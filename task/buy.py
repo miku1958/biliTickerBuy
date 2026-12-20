@@ -49,6 +49,15 @@ from task.page_gate import (
     mobile_ticket_page_url,
     normalize_mobile_ticket_page_url,
 )
+from task.squat import (
+    SQUAT_SOLD_OUT_RETRY_BREAK_CODES,
+    SquatCandidate,
+    SquatStockChecker,
+    apply_candidate_to_tickets_info,
+    discover_squat_candidates,
+    format_squat_candidate_summary,
+    wait_for_squat_candidate,
+)
 from task.buy_types import (
     BuyStreamEvent,
     BuyStreamState,
@@ -278,6 +287,18 @@ def _precheck_notifiers(notifier_config) -> None:
 
 
 def buy_stream(config: BuyConfig):
+    squat_checkers: list[SquatStockChecker] = []
+    try:
+        yield from _buy_stream_impl(config, squat_checkers)
+    finally:
+        for checker in squat_checkers:
+            checker.close()
+
+
+def _buy_stream_impl(
+    config: BuyConfig,
+    squat_checkers: list[SquatStockChecker],
+):
     state = BuyStreamState()
 
     def emit(
@@ -534,12 +555,15 @@ def buy_stream(config: BuyConfig):
         logger.info(message)
         return emit("status", message)
 
+    latest_project_payload: dict | None = None
+
     def refresh_hot_and_warm():
-        nonlocal is_hot_project
+        nonlocal is_hot_project, latest_project_payload
         logger.info("预热/复检：开始拉取项目详情并预热连接")
         payload = fetch_project_payload(
             request=_request, project_id=int(tickets_info["project_id"])
         )
+        latest_project_payload = payload
         if bool(payload["hotProject"]) and not is_hot_project:
             is_hot_project = True
             tickets_info["is_hot_project"] = True
@@ -629,8 +653,85 @@ def buy_stream(config: BuyConfig):
                 ),
             ),
         )
+    squat_candidates: list[SquatCandidate] = []
+    squat_checker: SquatStockChecker | None = None
+    last_attempted_squat_key: tuple[int, int] | None = None
+    if config.squat_mode:
+        try:
+            squat_candidates = discover_squat_candidates(
+                payload=latest_project_payload or {},
+                base_tickets_info=tickets_info,
+                tier_filter=config.squat_tier_filter,
+            )
+        except ValueError as exc:
+            logger.error("蹲回流票候选场次初始化失败: {}", exc)
+            yield emit(
+                "error",
+                str(exc),
+                BuyStreamUpdate(status="failed", stage="蹲票配置无效"),
+            )
+            return
+        squat_checker = SquatStockChecker(
+            project_id=int(tickets_info["project_id"]),
+            source=config.squat_source,
+            proxy_string=config.https_proxys,
+            max_workers=min(8, max(1, len(squat_candidates))),
+        )
+        squat_checkers.append(squat_checker)
+        yield emit(
+            "status",
+            (
+                f"已开启蹲回流票模式（接口={config.squat_source}，"
+                f"轮询间隔={config.squat_interval_ms}ms），"
+                f"共监控 {len(squat_candidates)} 个场次："
+                f"{format_squat_candidate_summary(squat_candidates)}"
+            ),
+            BuyStreamUpdate(stage="蹲票监控"),
+        )
+
     while isRunning:
         try:
+            if config.squat_mode and squat_checker is not None:
+                yield emit(
+                    "stage",
+                    f"正在蹲守 {len(squat_candidates)} 个场次的回流票...",
+                    BuyStreamUpdate(stage="蹲票监控"),
+                )
+                selected_candidate: SquatCandidate | None = None
+                for event_kind, event_msg, candidate in wait_for_squat_candidate(
+                    checker=squat_checker,
+                    candidates=squat_candidates,
+                    interval_ms=config.squat_interval_ms,
+                    avoid_key=last_attempted_squat_key,
+                    prewarm_connection=lambda: _request.prewarm_h2_connection(
+                        f"{base_url}/"
+                    ),
+                ):
+                    if event_kind == "status" and event_msg:
+                        yield emit(
+                            "status",
+                            event_msg,
+                            BuyStreamUpdate(stage="蹲票监控"),
+                        )
+                    elif event_kind == "found" and candidate is not None:
+                        selected_candidate = candidate
+                        break
+                if selected_candidate is None:
+                    continue
+                last_attempted_squat_key = (
+                    selected_candidate.screen_id,
+                    selected_candidate.sku_id,
+                )
+                token_payload = apply_candidate_to_tickets_info(
+                    tickets_info, selected_candidate
+                )
+                detail = selected_candidate.detail
+                yield emit(
+                    "stage",
+                    f"检测到回流票，立即下单：{detail}",
+                    BuyStreamUpdate(stage="检测到回流票"),
+                )
+
             request_result: dict | None = None
             ticket_collection_t = clock.current_time_ms()
             ticket_state = init_ctoken_state(
@@ -704,6 +805,7 @@ def buy_stream(config: BuyConfig):
             result = None
             retry_outcome = RetryOutcome()
             token_expired = False
+            squat_sold_out_break = False
             terminal_result: tuple[int, dict, CreateOrderTerminalRule] | None = None
             attempt = 1
             while attempt <= effective_retry_limit:
@@ -775,6 +877,20 @@ def buy_stream(config: BuyConfig):
                             yield emit_reprepare("token过期")
                             token_expired = True
                             break
+                        if (
+                            config.squat_mode
+                            and err in SQUAT_SOLD_OUT_RETRY_BREAK_CODES
+                        ):
+                            yield emit(
+                                "status",
+                                f"蹲票模式：当前场次返回 [{err}]（库存不足/不可售），立即返回继续监控其他场次",
+                                BuyStreamUpdate(
+                                    attempt_current=attempt,
+                                    attempt_total=effective_retry_limit,
+                                ),
+                            )
+                            squat_sold_out_break = True
+                            break
                         if err == 100034:
                             yield emit(
                                 "status",
@@ -843,6 +959,7 @@ def buy_stream(config: BuyConfig):
                     if (
                         result is not None
                         or token_expired
+                        or squat_sold_out_break
                         or terminal_result is not None
                     ):
                         break
@@ -861,6 +978,7 @@ def buy_stream(config: BuyConfig):
                 if (
                     result is not None
                     or token_expired
+                    or squat_sold_out_break
                     or terminal_result is not None
                     or not isRunning
                 ):

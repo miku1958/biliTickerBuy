@@ -9,6 +9,9 @@ from typing import Any, Callable, ClassVar
 DEFAULT_CREATE_RETRY_LIMIT = 10
 DEFAULT_CREATE_REQUEST_BATCH_SIZE = 1
 DEFAULT_OUTER_LOOP_INTERVAL = 1000
+DEFAULT_SQUAT_INTERVAL_MS = 1000
+MIN_SQUAT_INTERVAL_MS = 100
+VALID_SQUAT_SOURCES = {"stock_check", "getv2"}
 
 
 def str_to_bool(value: Any) -> bool:
@@ -19,6 +22,13 @@ def str_to_bool(value: Any) -> bool:
 
 def normalize_log_level(value: Any) -> str:
     return str(value or "standard").lower()
+
+
+def normalize_squat_source(value: Any) -> str:
+    text = str(value or "stock_check").strip().lower().replace("-", "_")
+    if text in VALID_SQUAT_SOURCES:
+        return text
+    return "stock_check"
 
 
 def config_field(

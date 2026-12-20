@@ -10,6 +10,10 @@ from gradio import SelectData
 from loguru import logger
 
 from app_cmd.config.BuyConfig import BuyConfig
+from app_cmd.config.ConfigBasic import (
+    DEFAULT_SQUAT_INTERVAL_MS,
+    MIN_SQUAT_INTERVAL_MS,
+)
 from tab.log import (
     refresh_task_panel,
     render_task_manager_panel,
@@ -223,6 +227,35 @@ def go_start_tab():
                         value=False,
                         info="跳过 NTP 校时。",
                     )
+                with gr.Row():
+                    squat_mode_ui = gr.Checkbox(
+                        label="蹲回流票模式（监控同档位全部场次）",
+                        value=False,
+                        info="预热后轮询全部匹配场次库存，有退票/回流票时零延迟切换场次立即下单。",
+                    )
+                    squat_tier_filter_ui = gr.Textbox(
+                        label="蹲票档位过滤",
+                        value="",
+                        placeholder="留空自动匹配当前配置档位（如 S档）；支持逗号分隔多档；填 * 监控全部档位",
+                        info="仅在开启蹲回流票模式时生效。",
+                    )
+                    squat_interval_ms_ui = gr.Number(
+                        label="蹲票轮询间隔（毫秒）",
+                        value=DEFAULT_SQUAT_INTERVAL_MS,
+                        minimum=MIN_SQUAT_INTERVAL_MS,
+                        precision=0,
+                        step=100,
+                        info=f"默认 {DEFAULT_SQUAT_INTERVAL_MS}ms（每秒查一次）。",
+                    )
+                    squat_source_ui = gr.Dropdown(
+                        label="蹲票检测接口",
+                        choices=[
+                            ("stock_check（实时，推荐）", "stock_check"),
+                            ("getv2（单请求）", "getv2"),
+                        ],
+                        value="stock_check",
+                        info="仅在开启蹲回流票模式时生效。",
+                    )
 
         with gr.Row(elem_classes="btb-inline-actions !justify-end"):
             interval_ui = gr.Number(
@@ -323,7 +356,17 @@ def go_start_tab():
         )
         return proc
 
-    def start_go(files, time_start, interval, start_delay_ms, use_local_time):
+    def start_go(
+        files,
+        time_start,
+        interval,
+        start_delay_ms,
+        use_local_time,
+        squat_mode=False,
+        squat_tier_filter="",
+        squat_interval_ms=DEFAULT_SQUAT_INTERVAL_MS,
+        squat_source="stock_check",
+    ):
         if not files:
             gr.Warning("未提交抢票配置。")
             return gr.update(visible=False), gr.skip(), gr.skip()
@@ -334,6 +377,11 @@ def go_start_tab():
             interval = DEFAULT_REQUEST_INTERVAL
         interval = max(1, interval)
         ConfigDB.insert("requestInterval", interval)
+
+        try:
+            parsed_squat_interval_ms = int(squat_interval_ms)
+        except (TypeError, ValueError):
+            parsed_squat_interval_ms = DEFAULT_SQUAT_INTERVAL_MS
 
         https_proxys = ConfigDB.get("https_proxy") or ""
         include_direct_proxy = ConfigDB.get_as_bool("proxyIncludeDirect", True)
@@ -352,6 +400,10 @@ def go_start_tab():
             interval=interval,
             start_delay_ms=start_delay_ms,
             use_local_time=use_local_time,
+            squat_mode=bool(squat_mode),
+            squat_tier_filter=str(squat_tier_filter or "").strip(),
+            squat_interval_ms=parsed_squat_interval_ms,
+            squat_source=squat_source,
         )
         started = gr.update(visible=True), DEFAULT_START_DELAY_MS, False
         proxy_assignment_strategy = str(
@@ -529,15 +581,23 @@ def go_start_tab():
             interval_ui,
             start_delay_ms_ui,
             use_local_time_ui,
+            squat_mode_ui,
+            squat_tier_filter_ui,
+            squat_interval_ms_ui,
+            squat_source_ui,
         ],
         outputs=[task_panel, start_delay_ms_ui, use_local_time_ui],
         js="""
-        (files, timeStart, interval, startDelayMs, useLocalTime) => [
+        (files, timeStart, interval, startDelayMs, useLocalTime, squatMode, squatTierFilter, squatIntervalMs, squatSource) => [
             files,
             document.getElementById("datetime")?.value ?? timeStart,
             interval,
             startDelayMs,
             useLocalTime,
+            squatMode,
+            squatTierFilter,
+            squatIntervalMs,
+            squatSource,
         ]
         """,
     ).then(

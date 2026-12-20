@@ -6,9 +6,12 @@ from app_cmd.config.ConfigBasic import (
     BasicConfig,
     DEFAULT_CREATE_REQUEST_BATCH_SIZE,
     DEFAULT_CREATE_RETRY_LIMIT,
+    DEFAULT_SQUAT_INTERVAL_MS,
+    MIN_SQUAT_INTERVAL_MS,
     config_field,
     nested_config_field,
     normalize_log_level,
+    normalize_squat_source,
     str_to_bool,
 )
 from app_cmd.config.NotifierConfig import NotifierConfig
@@ -309,8 +312,50 @@ class BuyConfig(BasicConfig):
     )
     """Use the system clock and skip NTP synchronization."""
 
+    squat_mode: bool = config_field(
+        False,
+        env="BTB_SQUAT_MODE",
+        runtime="squat_mode",
+        cast=str_to_bool,
+        cli_true="--squat-mode",
+        cli_false="--no-squat-mode",
+    )
+    """Watch all matching screens for refund/restock tickets and order immediately upon detection."""
+
+    squat_tier_filter: str = config_field(
+        "",
+        env="BTB_SQUAT_TIER_FILTER",
+        runtime="squat_tier_filter",
+        cli="--squat-tier-filter",
+        cast=str,
+        omit_cli_if_empty=False,
+    )
+    """Tier keyword filter for squat mode (e.g. 'S档'); empty matches the selected ticket's tier across all screens, '*' matches all tiers."""
+
+    squat_interval_ms: int = config_field(
+        DEFAULT_SQUAT_INTERVAL_MS,
+        env="BTB_SQUAT_INTERVAL_MS",
+        runtime="squat_interval_ms",
+        cli="--squat-interval-ms",
+        cast=int,
+    )
+    """Stock polling interval in milliseconds while in squat mode."""
+
+    squat_source: str = config_field(
+        "stock_check",
+        env="BTB_SQUAT_SOURCE",
+        runtime="squat_source",
+        cli="--squat-source",
+        cast=normalize_squat_source,
+    )
+    """Stock check backend for squat mode: 'stock_check' (real-time, recommended) or 'getv2'."""
+
     def __post_init__(self) -> None:
         self.start_delay_ms = max(0, self.start_delay_ms)
+        self.squat_interval_ms = max(
+            MIN_SQUAT_INTERVAL_MS, int(self.squat_interval_ms)
+        )
+        self.squat_source = normalize_squat_source(self.squat_source)
 
     @classmethod
     def from_runtime_options(
@@ -347,6 +392,10 @@ class BuyConfig(BasicConfig):
         show_qrcode: bool | None = None,
         start_delay_ms: int | None = None,
         use_local_time: bool = False,
+        squat_mode: bool = False,
+        squat_tier_filter: str = "",
+        squat_interval_ms: int | None = None,
+        squat_source: str | None = None,
     ) -> "BuyConfig":
         from util import ConfigDB
 
@@ -356,6 +405,8 @@ class BuyConfig(BasicConfig):
             "tickets_info": tickets_info,
             "time_start": time_start,
             "use_local_time": use_local_time,
+            "squat_mode": squat_mode,
+            "squat_tier_filter": squat_tier_filter,
         }
 
         if start_delay_ms is not None:
@@ -372,6 +423,12 @@ class BuyConfig(BasicConfig):
 
         if show_qrcode is not None:
             overrides["show_qrcode"] = show_qrcode
+
+        if squat_interval_ms is not None:
+            overrides["squat_interval_ms"] = squat_interval_ms
+
+        if squat_source is not None:
+            overrides["squat_source"] = squat_source
 
         return config.with_overrides(**overrides)
 
