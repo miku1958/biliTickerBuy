@@ -25,6 +25,7 @@ from util import (
     ConfigDB,
     GlobalStatusInstance,
     LOG_DIR,
+    TEMP_PATH,
     runtime_state_reader,
     runtime_state_writer,
 )
@@ -34,6 +35,7 @@ from util.Constant import (
     DEFAULT_MAX_RUN_DIRS,
     DEFAULT_REQUEST_INTERVAL,
     DEFAULT_START_DELAY_MS,
+    GO_SAVED_CONFIG_FILES_STATE_KEY,
     GO_UPLOADED_FILES_STATE_KEY,
 )
 from util.TimeUtil import create_time_service
@@ -141,35 +143,244 @@ def _render_ticket_preview(config: dict) -> str:
     """
 
 
+_KEEP_DATETIME_VALUE = "__BTB_KEEP_DATETIME__"
+_SYNC_DATETIME_JS = f"""
+(value) => {{
+    const input = document.getElementById("datetime");
+    if (value === "{_KEEP_DATETIME_VALUE}") {{
+        return input ? input.value : "";
+    }}
+    if (input) {{
+        input.value = value || "";
+    }}
+    return value || "";
+}}
+"""
+
+
+def _is_ticket_config_dict(content) -> bool:
+    return (
+        isinstance(content, dict)
+        and content.get("project_id") is not None
+        and content.get("screen_id") is not None
+        and content.get("sku_id") is not None
+    )
+
+
+def _normalize_file_paths(files) -> list[str]:
+    if not files:
+        return []
+    raw_items = [files] if isinstance(files, str) else list(files)
+    normalized: list[str] = []
+    for item in raw_items:
+        path = item if isinstance(item, str) else getattr(item, "name", "")
+        if isinstance(path, str) and path.strip():
+            normalized.append(path.strip())
+    return normalized
+
+
+def _resolve_selected_config_files(saved_files, uploaded_files) -> list[str]:
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for path in (
+        *_normalize_file_paths(saved_files),
+        *_normalize_file_paths(uploaded_files),
+    ):
+        if not os.path.isfile(path):
+            continue
+        canonical = os.path.abspath(path)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        resolved.append(canonical)
+    return resolved
+
+
+def _list_generated_config_choices(
+    config_dir: str | None = None,
+) -> list[tuple[str, str]]:
+    target_dir = TEMP_PATH if config_dir is None else config_dir
+    if not target_dir or not os.path.isdir(target_dir):
+        return []
+
+    records: list[tuple[float, str, str, str]] = []
+    try:
+        with os.scandir(target_dir) as entries:
+            for entry in entries:
+                if not entry.name.lower().endswith(".json"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat_result = entry.stat()
+                    with open(entry.path, "r", encoding="utf-8") as handle:
+                        content = json.load(handle)
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        f"_list_generated_config_choices 读取已生成配置文件失败，已跳过 {entry.name}: {exc}"
+                    )
+                    continue
+                if not _is_ticket_config_dict(content):
+                    continue
+                detail = str(content.get("detail") or "").strip()
+                display_name = detail or os.path.splitext(entry.name)[0]
+                mtime_text = datetime.datetime.fromtimestamp(
+                    stat_result.st_mtime, tz=BEIJING_TZ
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                records.append(
+                    (
+                        stat_result.st_mtime,
+                        entry.name,
+                        f"{display_name} ({mtime_text})",
+                        os.path.abspath(entry.path),
+                    )
+                )
+    except OSError as exc:
+        logger.error(
+            f"_list_generated_config_choices 扫描已生成配置目录失败 ({target_dir}): {exc}"
+        )
+        return []
+
+    records.sort(key=lambda item: (-item[0], item[1]))
+    label_counts: dict[str, int] = {}
+    for _, _, label, _ in records:
+        label_counts[label] = label_counts.get(label, 0) + 1
+
+    choices: list[tuple[str, str]] = []
+    for _, filename, label, abs_path in records:
+        final_label = f"{label} [{filename}]" if label_counts[label] > 1 else label
+        choices.append((final_label, abs_path))
+    return choices
+
+
+def _render_ticket_preview_for_path(
+    filepath: str | None, *, error_prefix: str = "配置预览失败"
+) -> str:
+    if not filepath:
+        return _render_ticket_preview({})
+    try:
+        with open(filepath, "r", encoding="utf-8") as file:
+            content = json.load(file)
+        return _render_ticket_preview(content)
+    except Exception as e:
+        return (
+            f'<div class="btb-card-note">{error_prefix}：{html.escape(str(e))}</div>'
+        )
+
+
 @runtime_state_reader(GO_UPLOADED_FILES_STATE_KEY, kind="path_list")
 def _get_session_upload_files() -> list[str]:
     return []
 
 
+@runtime_state_reader(GO_SAVED_CONFIG_FILES_STATE_KEY, kind="path_list")
+def _get_session_saved_config_files() -> list[str]:
+    return []
+
+
+def _filter_valid_saved_selection(
+    selected_files, choices: list[tuple[str, str]]
+) -> list[str]:
+    valid_paths = {path for _, path in choices}
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for path in _normalize_file_paths(selected_files):
+        canonical = os.path.abspath(path)
+        if canonical in valid_paths and canonical not in seen:
+            seen.add(canonical)
+            filtered.append(canonical)
+    return filtered
+
+
 def _build_session_ticket_preview() -> str:
-    files = _get_session_upload_files()
+    files = _resolve_selected_config_files(
+        _get_session_saved_config_files(),
+        _get_session_upload_files(),
+    )
     if not files:
         return _render_ticket_preview({})
-    try:
-        with open(files[0], "r", encoding="utf-8") as file:
-            content = json.load(file)
-        return _render_ticket_preview(content)
-    except Exception as e:
-        return (
-            f'<div class="btb-card-note">配置预览恢复失败：{html.escape(str(e))}</div>'
+    return _render_ticket_preview_for_path(files[0], error_prefix="配置预览恢复失败")
+
+
+def _auto_fill_time(saved_files, uploaded_files, start_delay_ms, use_local_time):
+    files = _resolve_selected_config_files(saved_files, uploaded_files)
+    if not files:
+        gr.Warning("请先选择或上传至少一个抢票配置文件。")
+        return ""
+
+    sale_start_items: list[tuple[str, datetime.datetime]] = []
+    for filepath in files:
+        with open(filepath, "r", encoding="utf-8") as file:
+            config = json.load(file)
+
+        sale_start = _parse_sale_start(
+            config.get("sale_start", config.get("saleStart"))
         )
+        if sale_start is None:
+            raise gr.Error("缺少有效的 sale_start，请重新生成该配置。")
+        sale_start_items.append((os.path.basename(filepath), sale_start))
+
+    latest_sale_start = max(sale_start for _, sale_start in sale_start_items)
+    unique_sale_starts = sorted({sale_start for _, sale_start in sale_start_items})
+    clock = create_time_service(use_local_time=use_local_time)
+    delay_ms = DEFAULT_START_DELAY_MS if start_delay_ms is None else start_delay_ms
+    seconds_until_sale = latest_sale_start.timestamp() - clock.now()
+    if seconds_until_sale + delay_ms / 1000 <= 0:
+        gr.Warning("计划开抢时间已过，不需要填写抢票时间。\n")
+        return ""
+
+    autofill_value = latest_sale_start.strftime("%Y-%m-%dT%H:%M:%S")
+    if len(unique_sale_starts) == 1:
+        gr.Info("已自动填写抢票时间。\n")
+        return autofill_value
+
+    gr.Warning(
+        "抢票的起始时间不一样，已自动填写为最晚的起售时间，确保所有票档届时都已开始抢票。\n"
+    )
+    return autofill_value
+
+
+def _maybe_auto_fill_time(saved_files, uploaded_files, start_delay_ms, use_local_time):
+    if not ConfigDB.get("autoFillTime"):
+        return _KEEP_DATETIME_VALUE
+    if not _resolve_selected_config_files(saved_files, uploaded_files):
+        return _KEEP_DATETIME_VALUE
+    return _auto_fill_time(
+        saved_files, uploaded_files, start_delay_ms, use_local_time
+    )
 
 
 def go_start_tab():
+    initial_saved_choices = _list_generated_config_choices()
+    initial_saved_values = _filter_valid_saved_selection(
+        _get_session_saved_config_files(),
+        initial_saved_choices,
+    )
     with gr.Column(elem_classes="btb-page-section"):
         with gr.Column(elem_classes="btb-card btb-card-sky btb-layout-card"):
             with gr.Row(elem_classes="!items-stretch !gap-3"):
-                upload_ui = gr.Files(
-                    label="每一个上传的文件都会启动一个抢票程序",
-                    file_count="multiple",
-                    value=_get_session_upload_files,
-                    scale=5,
-                )
+                with gr.Column(scale=5):
+                    with gr.Row(elem_classes="!items-end !gap-2"):
+                        saved_config_ui = gr.Dropdown(
+                            label="直接选择已生成的配置（可多选，无需重新上传）",
+                            choices=initial_saved_choices,
+                            value=initial_saved_values,
+                            multiselect=True,
+                            interactive=True,
+                            info="在「生成配置」页生成的配置文件会自动出现在这里，按最新生成排序。",
+                            scale=5,
+                        )
+                        refresh_saved_configs_btn = gr.Button(
+                            "刷新列表",
+                            elem_classes="btb-soft-button",
+                            scale=0,
+                            min_width=100,
+                        )
+                    upload_ui = gr.Files(
+                        label="或手动上传本地配置文件（每个配置都会启动一个抢票程序）",
+                        file_count="multiple",
+                        value=_get_session_upload_files,
+                    )
                 with gr.Column(scale=4):
                     ticket_ui = gr.HTML(
                         value=_build_session_ticket_preview,
@@ -267,65 +478,33 @@ def go_start_tab():
 
     @runtime_state_writer(GO_UPLOADED_FILES_STATE_KEY, kind="path_list")
     def upload(filepath):
-        try:
-            with open(filepath[0], "r", encoding="utf-8") as file:
-                content = json.load(file)
-            return gr.update(value=_render_ticket_preview(content), visible=True)
-        except Exception as e:
-            return gr.update(
-                value=(
-                    '<div class="btb-card-note">配置预览失败：'
-                    f"{html.escape(str(e))}</div>"
-                ),
-                visible=True,
-            )
+        paths = _normalize_file_paths(filepath)
+        return gr.update(
+            value=_render_ticket_preview_for_path(paths[0] if paths else None),
+            visible=True,
+        )
+
+    @runtime_state_writer(GO_SAVED_CONFIG_FILES_STATE_KEY, kind="path_list")
+    def on_saved_configs_change(saved_files, uploaded_files):
+        saved_paths = _resolve_selected_config_files(saved_files, [])
+        if saved_paths:
+            preview_target = saved_paths[-1]
+        else:
+            uploaded_paths = _resolve_selected_config_files([], uploaded_files)
+            preview_target = uploaded_paths[0] if uploaded_paths else None
+        return gr.update(
+            value=_render_ticket_preview_for_path(preview_target),
+            visible=True,
+        )
+
+    def refresh_saved_configs(current_selected):
+        choices = _list_generated_config_choices()
+        preserved = _filter_valid_saved_selection(current_selected, choices)
+        return gr.update(choices=choices, value=preserved)
 
     def file_select_handler(select_data: SelectData, files):
         file_label = files[select_data.index]
-        try:
-            with open(file_label, "r", encoding="utf-8") as file:
-                content = json.load(file)
-            return _render_ticket_preview(content)
-        except Exception as e:
-            return (
-                f'<div class="btb-card-note">配置预览失败：{html.escape(str(e))}</div>'
-            )
-
-    def auto_fill_time(files, start_delay_ms, use_local_time):
-        if not files:
-            gr.Warning("请先上传至少一个抢票配置文件。")
-            return ""
-
-        sale_start_items: list[tuple[str, datetime.datetime]] = []
-        for filepath in files:
-            with open(filepath, "r", encoding="utf-8") as file:
-                config = json.load(file)
-
-            sale_start = _parse_sale_start(
-                config.get("sale_start", config.get("saleStart"))
-            )
-            if sale_start is None:
-                raise gr.Error("缺少有效的 sale_start，请重新生成该配置。")
-            sale_start_items.append((os.path.basename(filepath), sale_start))
-
-        latest_sale_start = max(sale_start for _, sale_start in sale_start_items)
-        unique_sale_starts = sorted({sale_start for _, sale_start in sale_start_items})
-        clock = create_time_service(use_local_time=use_local_time)
-        delay_ms = DEFAULT_START_DELAY_MS if start_delay_ms is None else start_delay_ms
-        seconds_until_sale = latest_sale_start.timestamp() - clock.now()
-        if seconds_until_sale + delay_ms / 1000 <= 0:
-            gr.Warning("计划开抢时间已过，不需要填写抢票时间。\n")
-            return ""
-
-        autofill_value = latest_sale_start.strftime("%Y-%m-%dT%H:%M:%S")
-        if len(unique_sale_starts) == 1:
-            gr.Info("已自动填写抢票时间。\n")
-            return autofill_value
-
-        gr.Warning(
-            "抢票的起始时间不一样，已自动填写为最晚的起售时间，确保所有票档届时都已开始抢票。\n"
-        )
-        return autofill_value
+        return _render_ticket_preview_for_path(file_label)
 
     def split_proxies(https_proxy_list: list[str], task_num: int) -> list[list[str]]:
         assigned_proxies: list[list[str]] = [[] for _ in range(task_num)]
@@ -357,7 +536,8 @@ def go_start_tab():
         return proc
 
     def start_go(
-        files,
+        saved_files,
+        uploaded_files,
         time_start,
         interval,
         start_delay_ms,
@@ -367,8 +547,9 @@ def go_start_tab():
         squat_interval_ms=DEFAULT_SQUAT_INTERVAL_MS,
         squat_source="stock_check",
     ):
+        files = _resolve_selected_config_files(saved_files, uploaded_files)
         if not files:
-            gr.Warning("未提交抢票配置。")
+            gr.Warning("未选择或上传抢票配置。")
             return gr.update(visible=False), gr.skip(), gr.skip()
 
         try:
@@ -497,20 +678,31 @@ def go_start_tab():
         kind="path_list",
         value_getter=lambda args, kwargs, result: [],
     )
-    def clear_uploaded_files(_files):
-        return gr.update(value=_render_ticket_preview({}), visible=True)
+    def clear_uploaded_files(_files, saved_files):
+        saved_paths = _resolve_selected_config_files(saved_files, [])
+        preview_target = saved_paths[-1] if saved_paths else None
+        return gr.update(
+            value=_render_ticket_preview_for_path(preview_target),
+            visible=True,
+        )
 
+    saved_config_ui.change(
+        fn=on_saved_configs_change,
+        inputs=[saved_config_ui, upload_ui],
+        outputs=ticket_ui,
+    )
+    refresh_saved_configs_btn.click(
+        fn=refresh_saved_configs,
+        inputs=[saved_config_ui],
+        outputs=[saved_config_ui],
+        show_progress="hidden",
+    )
     upload_ui.upload(fn=upload, inputs=upload_ui, outputs=ticket_ui)
     upload_ui.change(fn=sync_uploaded_files, inputs=upload_ui, outputs=None)
 
-    def maybe_auto_fill_time(files, start_delay_ms, use_local_time):
-        if not ConfigDB.get("autoFillTime"):
-            return ""
-        return auto_fill_time(files, start_delay_ms, use_local_time)
-
     upload_ui.clear(
         fn=clear_uploaded_files,
-        inputs=upload_ui,
+        inputs=[upload_ui, saved_config_ui],
         outputs=ticket_ui,
     )
     upload_ui.select(file_select_handler, upload_ui, ticket_ui)
@@ -538,44 +730,39 @@ def go_start_tab():
     _time_tmp = gr.Textbox(visible=False)
     _auto_fill_time_tmp = gr.Textbox(visible=False)
     auto_fill_time_btn.click(
-        fn=auto_fill_time,
-        inputs=[upload_ui, start_delay_ms_ui, use_local_time_ui],
+        fn=_auto_fill_time,
+        inputs=[saved_config_ui, upload_ui, start_delay_ms_ui, use_local_time_ui],
         outputs=_auto_fill_time_tmp,
     ).then(
         fn=None,
         inputs=_auto_fill_time_tmp,
         outputs=_time_tmp,
-        js="""
-        (value) => {
-            const input = document.getElementById("datetime");
-            if (input) {
-                input.value = value || "";
-            }
-            return value || "";
-        }
-        """,
+        js=_SYNC_DATETIME_JS,
+    )
+    saved_config_ui.input(
+        fn=_maybe_auto_fill_time,
+        inputs=[saved_config_ui, upload_ui, start_delay_ms_ui, use_local_time_ui],
+        outputs=_auto_fill_time_tmp,
+    ).then(
+        fn=None,
+        inputs=_auto_fill_time_tmp,
+        outputs=_time_tmp,
+        js=_SYNC_DATETIME_JS,
     )
     upload_ui.upload(
-        fn=maybe_auto_fill_time,
-        inputs=[upload_ui, start_delay_ms_ui, use_local_time_ui],
+        fn=_maybe_auto_fill_time,
+        inputs=[saved_config_ui, upload_ui, start_delay_ms_ui, use_local_time_ui],
         outputs=_auto_fill_time_tmp,
     ).then(
         fn=None,
         inputs=_auto_fill_time_tmp,
         outputs=_time_tmp,
-        js="""
-        (value) => {
-            const input = document.getElementById("datetime");
-            if (input) {
-                input.value = value || "";
-            }
-            return value || "";
-        }
-        """,
+        js=_SYNC_DATETIME_JS,
     )
     go_btn.click(
         fn=start_go,
         inputs=[
+            saved_config_ui,
             upload_ui,
             _time_tmp,
             interval_ui,
@@ -588,8 +775,9 @@ def go_start_tab():
         ],
         outputs=[task_panel, start_delay_ms_ui, use_local_time_ui],
         js="""
-        (files, timeStart, interval, startDelayMs, useLocalTime, squatMode, squatTierFilter, squatIntervalMs, squatSource) => [
-            files,
+        (savedFiles, uploadedFiles, timeStart, interval, startDelayMs, useLocalTime, squatMode, squatTierFilter, squatIntervalMs, squatSource) => [
+            savedFiles,
+            uploadedFiles,
             document.getElementById("datetime")?.value ?? timeStart,
             interval,
             startDelayMs,
@@ -612,8 +800,23 @@ def go_start_tab():
     )
 
     def load_go_start_configs():
-        return gr.update(
-            value=ConfigDB.get_as_int("requestInterval", DEFAULT_REQUEST_INTERVAL)
+        choices = _list_generated_config_choices()
+        preserved = _filter_valid_saved_selection(
+            _get_session_saved_config_files(),
+            choices,
+        )
+        return (
+            gr.update(
+                value=ConfigDB.get_as_int("requestInterval", DEFAULT_REQUEST_INTERVAL)
+            ),
+            gr.update(choices=choices, value=preserved),
         )
 
-    return task_refresh_token, task_panel, load_go_start_configs, [interval_ui]
+    return (
+        task_refresh_token,
+        task_panel,
+        load_go_start_configs,
+        [interval_ui, saved_config_ui],
+        refresh_saved_configs,
+        saved_config_ui,
+    )

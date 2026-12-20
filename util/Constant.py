@@ -3,6 +3,7 @@ import datetime
 
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
 GO_UPLOADED_FILES_STATE_KEY = "go.uploaded_config_files"
+GO_SAVED_CONFIG_FILES_STATE_KEY = "go.saved_config_files"
 DEFAULT_REQUEST_INTERVAL = 1000
 DEFAULT_START_DELAY_MS = 30
 DEFAULT_RATE_LIMIT_DELAY_MS = 300

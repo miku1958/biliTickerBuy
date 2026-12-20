@@ -190,12 +190,14 @@ def ticker_cmd(args: TickerCliArgs):
                     )
                 with gr.Tab("生成配置", id="config", elem_id="btb-tab-config"):
                     setting_tab(account_change_state)
-                with gr.Tab("操作抢票", id="go", elem_id="btb-tab-go"):
+                with gr.Tab("操作抢票", id="go", elem_id="btb-tab-go") as go_tab:
                     (
                         go_task_refresh_token,
                         go_task_panel,
                         load_go_start_configs,
                         go_start_load_outputs,
+                        refresh_saved_configs,
+                        saved_config_ui,
                     ) = go_start_tab()
                 with gr.Tab(
                     "高级设置",
@@ -226,6 +228,13 @@ def ticker_cmd(args: TickerCliArgs):
         demo.load(
             fn=load_login_tab,
             outputs=login_tab_load_outputs,
+            show_progress="hidden",
+            queue=False,
+        )
+        go_tab.select(
+            fn=refresh_saved_configs,
+            inputs=[saved_config_ui],
+            outputs=[saved_config_ui],
             show_progress="hidden",
             queue=False,
         )
