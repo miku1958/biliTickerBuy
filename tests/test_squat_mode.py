@@ -6,11 +6,15 @@ from types import SimpleNamespace
 import pytest
 import tyro
 
+from util.request.exceptions import BiliConnectionError
 from app_cmd.config.BuyConfig import BuyConfig
 from task import buy as buy_module
 from task.squat import (
+    SQUAT_PREPARE_REFRESH_INTERVAL_SECONDS,
+    SQUAT_PREPARE_TOKEN_TTL_SECONDS,
     SquatCandidate,
     SquatCheckError,
+    SquatPrepareCache,
     SquatRateLimitError,
     SquatStockChecker,
     _resolve_squat_proxy_list,
@@ -666,4 +670,450 @@ def test_buy_stream_squat_mode_reports_invalid_tier_filter_and_exits(monkeypatch
     assert events[-1].kind == "error"
     assert events[-1].state.status == "failed"
     assert events[-1].state.stage == "蹲票配置无效"
+
+
+def test_squat_prepare_cache_refreshes_at_ttl_minus_1s_with_stagger_and_cooldown():
+    assert SQUAT_PREPARE_TOKEN_TTL_SECONDS == 600.0
+    assert SQUAT_PREPARE_REFRESH_INTERVAL_SECONDS == 599.0
+
+    candidates = discover_squat_candidates(
+        payload=_sample_project_payload(has_eticket=True),
+        base_tickets_info=_sample_base_tickets_info(),
+        tier_filter="S档",
+    )[:2]
+    now = {"t": 100.0}
+    prepare_calls: list[tuple[int, float]] = []
+    fail_mode = {"mode": None}
+
+    def fake_prepare(candidate: SquatCandidate):
+        prepare_calls.append((candidate.sku_id, now["t"]))
+        if fail_mode["mode"] == "412":
+            raise SquatRateLimitError(412, "rate limited")
+        if fail_mode["mode"] == "conn":
+            raise BiliConnectionError("h2 timeout")
+        # Simulate 0.5s prepare RTT to prove expires_at is anchored BEFORE send.
+        started = int(now["t"])
+        now["t"] += 0.5
+        token = f"tok-{candidate.sku_id}-{started}"
+        return (token, {"errno": 0, "data": {"token": token, "ptoken": "pt"}}, object())
+
+    cache = SquatPrepareCache(
+        candidates=candidates,
+        prepare_fn=fake_prepare,
+        monotonic_fn=lambda: now["t"],
+    )
+
+    # First refresh warms candidate[0]; immediate second call is blocked by 1s stagger.
+    assert cache.refresh_one_due() == candidates[0]
+    assert now["t"] == 100.5
+    entry0 = cache.get_valid(candidates[0])
+    assert entry0 is not None
+    assert entry0.prepared_at == 100.0
+    assert entry0.expires_at == 699.0  # pre-send 100.0 + 599.0, NOT 699.5
+    assert cache.refresh_one_due() is None
+    assert cache.get_valid(candidates[1]) is None
+
+    # After 1s gap from start (101.0), candidate[1] warms.
+    now["t"] = 101.0
+    assert cache.refresh_one_due() == candidates[1]
+    assert cache.get_valid(candidates[1]) is not None
+
+    # Just before 599s (100.0 + 598.9 = 698.9), candidate[0] is still valid & not refreshed.
+    now["t"] = 698.9
+    entry0 = cache.get_valid(candidates[0])
+    assert entry0 is not None
+    assert entry0.order_token == f"tok-{candidates[0].sku_id}-100"
+    assert cache.refresh_one_due() is None
+
+    # At exactly 599s (100.0 + 599.0 = 699.0), candidate[0] expires and refreshes.
+    now["t"] = 699.0
+    assert cache.get_valid(candidates[0]) is None
+    assert cache.refresh_one_due() == candidates[0]
+    refreshed0 = cache.get_valid(candidates[0])
+    assert refreshed0 is not None
+    assert refreshed0.order_token == f"tok-{candidates[0].sku_id}-699"
+
+    # BiliConnectionError uses per-candidate 5s retry cooldown (NOT 30s auth/rate-limit).
+    cache.invalidate_all()
+    now["t"] = 800.0
+    fail_mode["mode"] = "conn"
+    assert cache.refresh_one_due() is None  # candidate[0] fails -> 5s cooldown
+    now["t"] = 804.0
+    assert cache.refresh_one_due() is None  # candidate[1] tried (not globally blocked)
+    assert prepare_calls[-1][0] == candidates[1].sku_id
+    fail_mode["mode"] = None
+    now["t"] = 805.0
+    assert cache.refresh_one_due() == candidates[0]  # 5s elapsed -> candidate[0] recovers
+
+    # HTTP 412 rate limit applies a global 30s cooldown blocking ALL candidates.
+    cache.invalidate_all()
+    now["t"] = 900.0
+    fail_mode["mode"] = "412"
+    assert cache.refresh_one_due() is None  # candidate[0] hits 412 -> global 30s cooldown
+    fail_mode["mode"] = None
+    calls_before_cooldown = len(prepare_calls)
+    now["t"] = 929.9
+    assert cache.refresh_one_due() is None  # ALL candidates blocked until 930.0
+    assert len(prepare_calls) == calls_before_cooldown
+    now["t"] = 930.0
+    assert cache.refresh_one_due() == candidates[0]
+    assert cache.get_valid(candidates[0]) is not None
+
+
+def test_wait_for_squat_candidate_refreshes_prepare_cache_only_on_empty_polls():
+    candidates = discover_squat_candidates(
+        payload=_sample_project_payload(has_eticket=True),
+        base_tickets_info=_sample_base_tickets_info(),
+        tier_filter="S档",
+    )
+    poll_count = {"n": 0}
+    refresh_calls = {"n": 0}
+
+    class _Checker:
+        def check_available(self, cands):
+            poll_count["n"] += 1
+            if poll_count["n"] < 3:
+                return []
+            return [cands[0]]
+
+    events = list(
+        wait_for_squat_candidate(
+            checker=_Checker(),  # type: ignore[arg-type]
+            candidates=candidates,
+            interval_ms=100,
+            refresh_prepare_cache=lambda: refresh_calls.__setitem__(
+                "n", refresh_calls["n"] + 1
+            ),
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 100.0,
+        )
+    )
+    assert refresh_calls["n"] == 2
+    assert events[-1][0] == "found"
+    assert events[-1][2] == candidates[0]
+
+
+def test_buy_stream_squat_mode_uses_prewarmed_prepare_cache_and_falls_back_on_100050(
+    monkeypatch,
+):
+    base_tickets = _sample_base_tickets_info()
+    prepare_calls: list[dict] = []
+    create_calls: list[dict] = []
+    poll_round = {"value": 0}
+    fake_now = {"t": 1000.0}
+
+    class _FakeBiliRequest:
+        def __init__(self, **_kwargs):
+            self._handler = None
+
+        def set_100001_handler(self, handler):
+            self._handler = handler
+
+        def handle_100001(self, _err):
+            return False
+
+        def prewarm_h2_connection(self, _url):
+            pass
+
+        def current_proxy_status(self):
+            return "直连"
+
+        def proxy_pool_status(self):
+            return "直连"
+
+        def get_user_agent(self):
+            return "Mozilla/5.0 test"
+
+        def post(self, url, data=None, isJson=False):
+            if "/api/ticket/order/prepare" in url:
+                prepare_calls.append(dict(data or {}))
+                idx = len(prepare_calls)
+                sku = (data or {}).get("sku_id")
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda idx=idx, sku=sku: {
+                        "errno": 0,
+                        "data": {"token": f"tok-{sku}-{idx}", "ptoken": f"pt-{idx}"},
+                    },
+                )
+            if "/api/ticket/order/createV2" in url:
+                create_calls.append(dict(data or {}))
+                call_num = len(create_calls)
+                if call_num == 1:
+                    # First refund hit uses cached token and hits 100009 (sold out).
+                    # Cache entry must stay valid for remaining TTL.
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"errno": 100009, "msg": "库存不足", "data": {}},
+                    )
+                if call_num == 2:
+                    # Second refund hit reuses the same cached token and gets 100050.
+                    # Must invalidate cache and immediately run ONE live prepare + createV2.
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {
+                            "errno": 100050,
+                            "msg": "当前页面已失效",
+                            "data": {},
+                        },
+                    )
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {"errno": 0, "data": {"orderId": 777666}},
+                )
+            raise AssertionError(f"unexpected url: {url}")
+
+    class _FakeSquatChecker:
+        def __init__(self, **_kwargs):
+            pass
+
+        def rotate_proxy(self):
+            return None
+
+        def close(self):
+            pass
+
+        def check_available(self, candidates):
+            poll_round["value"] += 1
+            if poll_round["value"] == 1:
+                # Empty poll #1: triggers background prepare warm-up for candidates[0].
+                fake_now["t"] += 2.0
+                return []
+            # Polls #2 and #3: candidates[0] has refund stock!
+            fake_now["t"] += 2.0
+            return [candidates[0]]
+
+    class _FakeNotifierManager:
+        @classmethod
+        def create_from_config(cls, **_kwargs):
+            return cls()
+
+        def start_all(self):
+            pass
+
+        def join_all(self, timeout=None):
+            pass
+
+        def send_all_sync(self, **_kwargs):
+            return {"ok": True}
+
+    monkeypatch.setattr(buy_module, "BiliRequest", _FakeBiliRequest)
+    monkeypatch.setattr(
+        buy_module,
+        "fetch_project_payload",
+        lambda **_kwargs: _sample_project_payload(has_eticket=True),
+    )
+    monkeypatch.setattr(buy_module, "SquatStockChecker", _FakeSquatChecker)
+    monkeypatch.setattr(buy_module, "NotifierManager", _FakeNotifierManager)
+    monkeypatch.setattr(buy_module, "_precheck_notifiers", lambda _cfg: None)
+    monkeypatch.setattr(buy_module.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(buy_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        buy_module,
+        "build_payment_result_with_fallback",
+        lambda _req, oid: (
+            {
+                "order_id": oid,
+                "order_detail_url": f"https://show.bilibili.com/platform/orderDetail.html?order_id={oid}",
+                "payment_code_url": "",
+                "payment_qr_url": "",
+            },
+            None,
+        ),
+    )
+
+    config = BuyConfig(
+        tickets_info=json.dumps(base_tickets),
+        use_local_time=True,
+        interval=100,
+        auto_open_payment_url=False,
+        show_qrcode=False,
+        squat_mode=True,
+        squat_tier_filter="S档",
+        squat_interval_ms=100,
+    )
+
+    events = list(buy_module.buy_stream(config))
+
+    # Only 2 prepare calls total:
+    #   #1 = background pre-warm during empty poll #1
+    #   #2 = immediate live fallback after createV2 returned 100050
+    # Both refund detections skipped prepare on entry!
+    assert len(prepare_calls) == 2
+    assert [c["sku_id"] for c in prepare_calls] == [977359, 977359]
+
+    # 3 createV2 calls:
+    #   #1 used cached tok-977359-1 -> 100009 (cache preserved)
+    #   #2 reused cached tok-977359-1 -> 100050 (invalidated + live fallback)
+    #   #3 used fresh live tok-977359-2 -> 0 (succeeded!)
+    assert [c["token"] for c in create_calls] == [
+        "tok-977359-1",
+        "tok-977359-1",
+        "tok-977359-2",
+    ]
+    assert any(event.state.status == "succeeded" for event in events)
+
+
+def test_buy_stream_squat_mode_caps_100050_fallback_to_one_and_invalidates_all_on_100001(
+    monkeypatch,
+):
+    base_tickets = _sample_base_tickets_info()
+    prepare_calls: list[dict] = []
+    create_calls: list[dict] = []
+    poll_round = {"value": 0}
+    fake_now = {"t": 2000.0}
+
+    class _FakeBiliRequest:
+        def __init__(self, **_kwargs):
+            self._handler = None
+
+        def set_100001_handler(self, handler):
+            self._handler = handler
+
+        def handle_100001(self, err):
+            if err == 100001 and self._handler is not None:
+                self._handler()
+                return True
+            return False
+
+        def prewarm_h2_connection(self, _url):
+            pass
+
+        def current_proxy_status(self):
+            return "直连"
+
+        def proxy_pool_status(self):
+            return "直连"
+
+        def get_user_agent(self):
+            return "Mozilla/5.0 test"
+
+        def post(self, url, data=None, isJson=False):
+            if "/api/ticket/order/prepare" in url:
+                prepare_calls.append(dict(data or {}))
+                idx = len(prepare_calls)
+                sku = (data or {}).get("sku_id")
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda idx=idx, sku=sku: {
+                        "errno": 0,
+                        "data": {"token": f"tok-{sku}-{idx}", "ptoken": f"pt-{idx}"},
+                    },
+                )
+            if "/api/ticket/order/createV2" in url:
+                create_calls.append(dict(data or {}))
+                call_num = len(create_calls)
+                if call_num in (1, 2):
+                    # Call #1 (cached) AND Call #2 (single live fallback) BOTH get 100050.
+                    # Must exit back to polling after ONE live fallback (no loop).
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"errno": 100050, "msg": "页面已失效", "data": {}},
+                    )
+                if call_num == 3:
+                    # Trigger 100001 on candidate[1] -> invalidates ALL cached entries.
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"errno": 100001, "msg": "暂无可售票", "data": {}},
+                    )
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {"errno": 0, "data": {"orderId": 888999}},
+                )
+            raise AssertionError(f"unexpected url: {url}")
+
+    class _FakeSquatChecker:
+        def __init__(self, **_kwargs):
+            pass
+
+        def rotate_proxy(self):
+            return None
+
+        def close(self):
+            pass
+
+        def check_available(self, candidates):
+            poll_round["value"] += 1
+            fake_now["t"] += 2.0
+            if poll_round["value"] in (1, 2, 3):
+                # Warm all 3 S-tier candidates (977359, 978081, 978099) on empty polls #1-#3.
+                return []
+            if poll_round["value"] == 4:
+                # Hit candidates[0]: cached 100050 -> single live fallback 100050 -> returns to poll #5!
+                return [candidates[0]]
+            if poll_round["value"] == 5:
+                # Hit candidates[1]: uses cached entry #2 -> returns 100001 (invalidates all) -> poll #6!
+                return [candidates[1]]
+            # Poll #6: hit previously untouched cached candidates[2] (978099);
+            # because 100001 invalidated all, must run live prepare instead of serving tok-978099-3!
+            return [candidates[2]]
+
+    class _FakeNotifierManager:
+        @classmethod
+        def create_from_config(cls, **_kwargs):
+            return cls()
+
+        def start_all(self):
+            pass
+
+        def join_all(self, timeout=None):
+            pass
+
+        def send_all_sync(self, **_kwargs):
+            return {"ok": True}
+
+    monkeypatch.setattr(buy_module, "BiliRequest", _FakeBiliRequest)
+    monkeypatch.setattr(
+        buy_module,
+        "fetch_project_payload",
+        lambda **_kwargs: _sample_project_payload(has_eticket=True),
+    )
+    monkeypatch.setattr(buy_module, "SquatStockChecker", _FakeSquatChecker)
+    monkeypatch.setattr(buy_module, "NotifierManager", _FakeNotifierManager)
+    monkeypatch.setattr(buy_module, "_precheck_notifiers", lambda _cfg: None)
+    monkeypatch.setattr(buy_module.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(buy_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        buy_module,
+        "build_payment_result_with_fallback",
+        lambda _req, oid: (
+            {
+                "order_id": oid,
+                "order_detail_url": f"https://show.bilibili.com/platform/orderDetail.html?order_id={oid}",
+                "payment_code_url": "",
+                "payment_qr_url": "",
+            },
+            None,
+        ),
+    )
+
+    config = BuyConfig(
+        tickets_info=json.dumps(base_tickets),
+        use_local_time=True,
+        interval=100,
+        auto_open_payment_url=False,
+        show_qrcode=False,
+        squat_mode=True,
+        squat_tier_filter="S档",
+        squat_interval_ms=100,
+        create_retry_limit=1,
+    )
+
+    events = list(buy_module.buy_stream(config))
+
+    # Prepare calls:
+    #   #1 = background warm candidates[0] (977359)
+    #   #2 = background warm candidates[1] (978081)
+    #   #3 = background warm candidates[2] (978099)
+    #   #4 = single live fallback for candidates[0] after cached 100050 (capped at 1!)
+    #   #5 = live prepare for untouched candidates[2] on poll #6 after 100001 cleared cache
+    assert [c["sku_id"] for c in prepare_calls] == [977359, 978081, 978099, 977359, 978099]
+    assert [c["token"] for c in create_calls] == [
+        "tok-977359-1",  # cached hit -> 100050
+        "tok-977359-4",  # single live fallback -> 100050 (exits to poll #5)
+        "tok-978081-2",  # cached hit on cand[1] -> 100001 (invalidates all, incl. cand[2])
+        "tok-978099-5",  # live prepare for cand[2] (proves tok-978099-3 was evicted) -> 0
+    ]
+    assert any(event.state.status == "succeeded" for event in events)
+
 

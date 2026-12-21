@@ -17,6 +17,7 @@ from app_cmd.config.ConfigBasic import (
 )
 from task.buy_helpers import build_token_payload
 from util.proxy.ProxyManager import ProxyManager
+from util.request.exceptions import BiliConnectionError, BiliRateLimitError
 
 STOCK_CHECK_URL = "https://show.bilibili.com/api/ticket/stock/check"
 PROJECT_GET_V2_URL = "https://show.bilibili.com/api/ticket/project/getV2"
@@ -27,9 +28,20 @@ SQUAT_USER_AGENT = (
 )
 WILDCARD_TIER_FILTERS = {"*", "all", "全部"}
 SQUAT_SOLD_OUT_RETRY_BREAK_CODES = frozenset({100009, 100016, 100017, 100039})
+TOKEN_EXPIRED_ERROR_CODES = frozenset({100050, 100051})
 SQUAT_REWARM_INTERVAL_SECONDS = 30.0
 SQUAT_HEARTBEAT_INTERVAL_SECONDS = 30.0
 SQUAT_MAX_BACKOFF_SECONDS = 30.0
+# Verified against Bilibili createV2: prepare token/ptoken stays valid through 600s
+# and flips to errno=100050 at 601s; refresh 1s early (599s) from prepare start.
+SQUAT_PREPARE_TOKEN_TTL_SECONDS = 600.0
+SQUAT_PREPARE_REFRESH_LEAD_SECONDS = 1.0
+SQUAT_PREPARE_REFRESH_INTERVAL_SECONDS = (
+    SQUAT_PREPARE_TOKEN_TTL_SECONDS - SQUAT_PREPARE_REFRESH_LEAD_SECONDS
+)
+SQUAT_PREPARE_MIN_STAGGER_SECONDS = 1.0
+SQUAT_PREPARE_RETRY_COOLDOWN_SECONDS = 5.0
+SQUAT_PREPARE_RATE_LIMIT_COOLDOWN_SECONDS = 30.0
 
 
 class SquatCheckError(RuntimeError):
@@ -496,6 +508,196 @@ class SquatStockChecker:
         return []
 
 
+@dataclass(slots=True)
+class PreparedOrderEntry:
+    order_token: str
+    request_result: dict[str, Any]
+    ticket_state: Any
+    prepared_at: float
+    expires_at: float
+
+
+class SquatPrepareCache:
+    """Per-candidate order/prepare token cache refreshed at TTL - 1s (599s)."""
+
+    def __init__(
+        self,
+        *,
+        candidates: Sequence[SquatCandidate],
+        prepare_fn: Callable[[SquatCandidate], tuple[str, dict[str, Any], Any] | None],
+        refresh_interval_seconds: float = SQUAT_PREPARE_REFRESH_INTERVAL_SECONDS,
+        min_refresh_gap_seconds: float = SQUAT_PREPARE_MIN_STAGGER_SECONDS,
+        retry_cooldown_seconds: float = SQUAT_PREPARE_RETRY_COOLDOWN_SECONDS,
+        rate_limit_cooldown_seconds: float = SQUAT_PREPARE_RATE_LIMIT_COOLDOWN_SECONDS,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
+        if refresh_interval_seconds <= 0:
+            raise ValueError("refresh_interval_seconds must be positive")
+        self._candidates = list(candidates)
+        self._prepare_fn = prepare_fn
+        self.refresh_interval_seconds = float(refresh_interval_seconds)
+        self.min_refresh_gap_seconds = max(0.0, float(min_refresh_gap_seconds))
+        self.retry_cooldown_seconds = max(0.0, float(retry_cooldown_seconds))
+        self.rate_limit_cooldown_seconds = max(
+            self.retry_cooldown_seconds, float(rate_limit_cooldown_seconds)
+        )
+        self._monotonic_fn = time.monotonic if monotonic_fn is None else monotonic_fn
+        self._entries: dict[tuple[int, int], PreparedOrderEntry] = {}
+        self._next_retry_at: dict[tuple[int, int], float] = {}
+        self._global_cooldown_until: float = 0.0
+        self._last_attempt_at: float | None = None
+
+    def now(self) -> float:
+        return self._monotonic_fn()
+
+    @staticmethod
+    def _key(candidate: SquatCandidate) -> tuple[int, int]:
+        return (candidate.screen_id, candidate.sku_id)
+
+    def get_valid(self, candidate: SquatCandidate) -> PreparedOrderEntry | None:
+        key = self._key(candidate)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        if self._monotonic_fn() < entry.expires_at:
+            return entry
+        self._entries.pop(key, None)
+        return None
+
+    def put(
+        self,
+        candidate: SquatCandidate,
+        *,
+        order_token: str,
+        request_result: dict[str, Any],
+        ticket_state: Any,
+        prepared_at: float | None = None,
+    ) -> PreparedOrderEntry:
+        issued_at = self._monotonic_fn() if prepared_at is None else float(prepared_at)
+        entry = PreparedOrderEntry(
+            order_token=order_token,
+            request_result=request_result,
+            ticket_state=ticket_state,
+            prepared_at=issued_at,
+            expires_at=issued_at + self.refresh_interval_seconds,
+        )
+        key = self._key(candidate)
+        self._entries[key] = entry
+        self._next_retry_at.pop(key, None)
+        return entry
+
+    def invalidate(self, candidate: SquatCandidate) -> None:
+        self._entries.pop(self._key(candidate), None)
+
+    def invalidate_all(self) -> None:
+        self._entries.clear()
+
+    def _select_next_due(self, now: float) -> SquatCandidate | None:
+        missing_candidate: SquatCandidate | None = None
+        expired_candidate: SquatCandidate | None = None
+        earliest_expiry = float("inf")
+
+        for candidate in self._candidates:
+            key = self._key(candidate)
+            if now < self._next_retry_at.get(key, 0.0):
+                continue
+            entry = self._entries.get(key)
+            if entry is None:
+                if missing_candidate is None:
+                    missing_candidate = candidate
+                continue
+            if now >= entry.expires_at and entry.expires_at < earliest_expiry:
+                earliest_expiry = entry.expires_at
+                expired_candidate = candidate
+
+        return missing_candidate if missing_candidate is not None else expired_candidate
+
+    def refresh_one_due(self) -> SquatCandidate | None:
+        now = self._monotonic_fn()
+        if now < self._global_cooldown_until:
+            return None
+        if (
+            self._last_attempt_at is not None
+            and now - self._last_attempt_at < self.min_refresh_gap_seconds
+        ):
+            return None
+
+        candidate = self._select_next_due(now)
+        if candidate is None:
+            return None
+
+        key = self._key(candidate)
+        started_at = self._monotonic_fn()
+        self._last_attempt_at = started_at
+        try:
+            prepared = self._prepare_fn(candidate)
+        except (SquatRateLimitError, BiliRateLimitError) as exc:
+            cooldown = self.rate_limit_cooldown_seconds
+            self._global_cooldown_until = self._monotonic_fn() + cooldown
+            logger.error(
+                "蹲票预热 prepare 触发限流 (screen={}, sku={}): {}，全部场次暂停预热 {:.0f}s",
+                candidate.screen_id,
+                candidate.sku_id,
+                exc,
+                cooldown,
+            )
+            return None
+        except BiliConnectionError as exc:
+            cooldown = self.retry_cooldown_seconds
+            self._next_retry_at[key] = self._monotonic_fn() + cooldown
+            logger.error(
+                "蹲票预热 prepare 连接异常 (screen={}, sku={}): {}，{:.0f}s 后重试",
+                candidate.screen_id,
+                candidate.sku_id,
+                exc,
+                cooldown,
+            )
+            return None
+        except RuntimeError as exc:
+            cooldown = self.rate_limit_cooldown_seconds
+            self._global_cooldown_until = self._monotonic_fn() + cooldown
+            logger.error(
+                "蹲票预热 prepare 会话异常 (screen={}, sku={}): {}，全部场次暂停预热 {:.0f}s",
+                candidate.screen_id,
+                candidate.sku_id,
+                exc,
+                cooldown,
+            )
+            return None
+        except Exception as exc:
+            cooldown = self.retry_cooldown_seconds
+            self._next_retry_at[key] = self._monotonic_fn() + cooldown
+            logger.error(
+                "蹲票预热 prepare 失败 (screen={}, sku={}): {}，{:.0f}s 后重试",
+                candidate.screen_id,
+                candidate.sku_id,
+                exc,
+                cooldown,
+            )
+            return None
+
+        if prepared is None:
+            self._next_retry_at[key] = self._monotonic_fn() + self.retry_cooldown_seconds
+            return None
+
+        order_token, request_result, ticket_state = prepared
+        self.put(
+            candidate,
+            order_token=order_token,
+            request_result=request_result,
+            ticket_state=ticket_state,
+            prepared_at=started_at,
+        )
+        elapsed_ms = max(0.0, (self._monotonic_fn() - started_at) * 1000.0)
+        logger.info(
+            "蹲票预热 prepare 缓存已更新：{}（耗时 {:.0f}ms，{:.0f}s 后刷新）",
+            candidate.detail,
+            elapsed_ms,
+            self.refresh_interval_seconds,
+        )
+        return candidate
+
+
 def compute_squat_backoff_seconds(consecutive_errors: int) -> float:
     step = max(1, consecutive_errors)
     return min(SQUAT_MAX_BACKOFF_SECONDS, float(2 ** min(step, 5)))
@@ -515,10 +717,13 @@ def wait_for_squat_candidate(
     interval_ms: int,
     avoid_key: tuple[int, int] | None = None,
     prewarm_connection: Callable[[], None] | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    monotonic_fn: Callable[[], float] = time.monotonic,
+    refresh_prepare_cache: Callable[[], object] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
 ):
     """Generator polling candidates until one has stock, yielding status messages."""
+    sleep_fn = time.sleep if sleep_fn is None else sleep_fn
+    monotonic_fn = time.monotonic if monotonic_fn is None else monotonic_fn
     interval_seconds = max(MIN_SQUAT_INTERVAL_MS, int(interval_ms)) / 1000.0
     poll_count = 0
     consecutive_errors = 0
@@ -601,6 +806,12 @@ def wait_for_squat_candidate(
                 prewarm_connection()
             except Exception as exc:
                 logger.error("蹲票期间保活预热 H2 连接失败: {}", exc)
+
+        if refresh_prepare_cache is not None:
+            try:
+                refresh_prepare_cache()
+            except Exception as exc:
+                logger.error("蹲票期间刷新 prepare 缓存失败: {}", exc)
 
         if now - last_heartbeat_at >= SQUAT_HEARTBEAT_INTERVAL_SECONDS:
             last_heartbeat_at = now
