@@ -165,7 +165,13 @@ class GlobalStatus:
         return self.state_get_path_list("go.uploaded_config_files")
 
     def register_task_log(
-        self, title: str, mode: str, log_file: str, pid: int | None = None
+        self,
+        title: str,
+        mode: str,
+        log_file: str,
+        pid: int | None = None,
+        created_at: float | None = None,
+        status: str = "运行中",
     ) -> None:
         self.task_logs.insert(
             0,
@@ -173,9 +179,9 @@ class GlobalStatus:
                 title=title,
                 mode=mode,
                 log_file=log_file,
-                created_at=time.time(),
+                created_at=time.time() if created_at is None else created_at,
                 pid=pid,
-                status="运行中",
+                status=status,
             ),
         )
         self.task_logs = self.task_logs[:50]
@@ -183,13 +189,24 @@ class GlobalStatus:
     def get_task_logs(self) -> list[TaskLogEntry]:
         return list(self.task_logs)
 
-    def get_task_log(self, pid: int) -> TaskLogEntry | None:
+    def get_task_log(self, pid: int | None) -> TaskLogEntry | None:
+        if pid is None:
+            return None
         for entry in self.task_logs:
             if entry.pid == pid:
                 return entry
         return None
 
-    def remove_task_log(self, pid: int) -> None:
+    def get_task_log_by_path(self, log_file: str) -> TaskLogEntry | None:
+        target = os.path.abspath(log_file)
+        for entry in self.task_logs:
+            if entry.log_file and os.path.abspath(entry.log_file) == target:
+                return entry
+        return None
+
+    def remove_task_log(self, pid: int | None) -> None:
+        if pid is None:
+            return
         self.task_logs = [entry for entry in self.task_logs if entry.pid != pid]
 
     def remove_task_logs_by_paths(self, log_files: list[str] | set[str]) -> None:

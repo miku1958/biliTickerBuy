@@ -132,9 +132,9 @@ def show_update_loading():
     )
 
 
-def update_tab(demo: gr.Blocks):
+def update_tab(demo: gr.Blocks | None = None):
     status = gr.HTML(
-        '<div class="btb-update-status"><strong>正在检查更新…</strong></div>'
+        '<div class="btb-update-status"><strong>切换到此标签页或点击“检查更新”时检测新版本</strong></div>'
     )
     release_state = gr.State(None)
 
@@ -144,7 +144,6 @@ def update_tab(demo: gr.Blocks):
     notice = gr.Markdown(_update_hint(_saved_channel()))
 
     check_outputs = [status, release_state, notice]
-    demo.load(load_update_check, outputs=check_outputs)
     stable_button.click(
         show_update_loading,
         outputs=check_outputs,
@@ -153,3 +152,4 @@ def update_tab(demo: gr.Blocks):
         run_stable_update_check,
         outputs=check_outputs,
     )
+    return load_update_check, check_outputs

@@ -109,6 +109,10 @@ def clear_log_files():
         gr.Info("当前没有可清除的日志文件。")
         return refresh_log_panel()
 
+    from tab.go import prune_persisted_go_tasks, sync_persisted_go_task_completion
+
+    sync_persisted_go_task_completion()
+
     removed_paths: list[str] = []
     skipped_running: list[str] = []
     truncated_files: list[str] = []
@@ -132,6 +136,7 @@ def clear_log_files():
 
     if removed_paths:
         GlobalStatusInstance.remove_task_logs_by_paths(removed_paths)
+        prune_persisted_go_tasks(removed_paths)
 
     if removed_paths or truncated_files:
         message_parts: list[str] = []
@@ -429,18 +434,28 @@ def stop_all_running_tasks():
     return refresh_task_panel()
 
 
-def remove_task(pid: int):
-    entry = GlobalStatusInstance.get_task_log(pid)
+def remove_task(pid: int | None = None, *, log_file: str | None = None):
+    entry = (
+        GlobalStatusInstance.get_task_log_by_path(log_file)
+        if log_file
+        else GlobalStatusInstance.get_task_log(pid)
+    )
     if entry is None:
         gr.Warning("任务记录不存在。")
         return refresh_task_panel()
 
-    if entry.status == TASK_STATUS_RUNNING:
-        message = terminate_task(pid)
+    if entry.status == TASK_STATUS_RUNNING and entry.pid:
+        message = terminate_task(entry.pid)
         if entry.log_file:
             append_stop_log(entry.log_file, entry.title, message)
 
-    GlobalStatusInstance.remove_task_log(pid)
+    if entry.log_file:
+        GlobalStatusInstance.remove_task_logs_by_paths([entry.log_file])
+        from tab.go import prune_persisted_go_tasks
+
+        prune_persisted_go_tasks([entry.log_file])
+    elif entry.pid is not None:
+        GlobalStatusInstance.remove_task_log(entry.pid)
     gr.Info("已移除任务卡。")
     return refresh_task_panel()
 
@@ -561,7 +576,9 @@ def render_task_manager_panel(task_panel):
                             min_width=84,
                         )
                         remove_btn.click(
-                            fn=lambda pid=entry.pid: remove_task(pid),
+                            fn=lambda pid=entry.pid, log_file=entry.log_file: remove_task(
+                                pid, log_file=log_file
+                            ),
                             outputs=[refresh_token, task_panel],
                         )
 

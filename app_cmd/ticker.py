@@ -22,7 +22,13 @@ def shutdown_app_process(delay_seconds: float = 1.0) -> None:
 
 
 def ticker_cmd(args: TickerCliArgs):
-    from tab.go import go_start_tab
+    from tab.go import (
+        RESTORE_GO_UI_JS,
+        get_persisted_uploaded_config_files,
+        go_start_tab,
+        has_unfinished_go_state,
+        restore_persisted_go_tasks,
+    )
     from tab.config import go_settings_tab
     from tab.log import log_tab, refresh_log_panel, refresh_task_panel
     from tab.problems import problems_tab
@@ -72,12 +78,15 @@ def ticker_cmd(args: TickerCliArgs):
     """
 
     def refresh_all_task_panels():
+        restore_persisted_go_tasks()
         go_refresh_token, go_panel_update = refresh_task_panel()
         log_refresh_token, log_panel_update = refresh_log_panel()
         go_start_updates = load_go_start_configs()
         if not isinstance(go_start_updates, (list, tuple)):
             go_start_updates = [go_start_updates]
+        tabs_update = gr.update(selected="go") if has_unfinished_go_state() else gr.update()
         return (
+            tabs_update,
             go_refresh_token,
             go_panel_update,
             log_refresh_token,
@@ -89,17 +98,17 @@ def ticker_cmd(args: TickerCliArgs):
         title="biliTickerBuy",
     ) as demo:
         launch_head = """
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/index.css">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/500.css">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/600.css">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/700.css">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/index.css" media="print" onload="this.media='all'">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/500.css" media="print" onload="this.media='all'">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/600.css" media="print" onload="this.media='all'">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-sc@5.1.1/700.css" media="print" onload="this.media='all'">
 
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-serif-sc@5.1.1/600.css">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-serif-sc@5.1.1/600.css" media="print" onload="this.media='all'">
 
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/index.css">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/500.css">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/700.css">
-        <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/index.css" media="print" onload="this.media='all'">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/500.css" media="print" onload="this.media='all'">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.1.1/700.css" media="print" onload="this.media='all'">
+        <script defer src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
         <script>
         (function(){
             function isMobileLike() {
@@ -183,7 +192,12 @@ def ticker_cmd(args: TickerCliArgs):
         with gr.Column(elem_classes="btb-app-shell"):
             header_ui = gr.HTML(header, visible=not hide_header)
             account_change_state = gr.State("")
-            with gr.Tabs(elem_id="btb-main-tabs", elem_classes="btb-top-tabs"):
+            initial_tab_id = "go" if has_unfinished_go_state() else "login"
+            with gr.Tabs(
+                elem_id="btb-main-tabs",
+                elem_classes="btb-top-tabs",
+                selected=initial_tab_id,
+            ) as main_tabs:
                 with gr.Tab("账号登录", id="login", elem_id="btb-tab-login"):
                     load_login_tab, login_tab_load_outputs = login_tab(
                         account_change_state
@@ -198,6 +212,8 @@ def ticker_cmd(args: TickerCliArgs):
                         go_start_load_outputs,
                         refresh_saved_configs,
                         saved_config_ui,
+                        go_restore_payload_ui,
+                        go_time_tmp,
                     ) = go_start_tab()
                 with gr.Tab(
                     "高级设置",
@@ -210,20 +226,30 @@ def ticker_cmd(args: TickerCliArgs):
                     ) = go_settings_tab(header_ui)
                 with gr.Tab("项目说明", id="guide", elem_id="btb-tab-guide"):
                     problems_tab()
-                with gr.Tab("软件更新", id="update", elem_id="btb-tab-update"):
-                    update_tab(demo)
+                with gr.Tab(
+                    "软件更新",
+                    id="update",
+                    elem_id="btb-tab-update",
+                ) as update_tab_item:
+                    load_update_check, update_check_outputs = update_tab(demo)
                 with gr.Tab("日志查看", id="logs", elem_id="btb-tab-logs"):
                     log_task_refresh_token, log_task_panel = log_tab()
 
         demo.load(
             fn=refresh_all_task_panels,
             outputs=[
+                main_tabs,
                 go_task_refresh_token,
                 go_task_panel,
                 log_task_refresh_token,
                 log_task_panel,
                 *go_start_load_outputs,
             ],
+        ).then(
+            fn=None,
+            inputs=[go_restore_payload_ui],
+            outputs=[go_time_tmp],
+            js=RESTORE_GO_UI_JS,
         )
         demo.load(
             fn=load_login_tab,
@@ -245,6 +271,13 @@ def ticker_cmd(args: TickerCliArgs):
             show_progress="hidden",
             queue=False,
         )
+        update_tab_item.select(
+            fn=load_update_check,
+            inputs=None,
+            outputs=update_check_outputs,
+            show_progress="hidden",
+            queue=False,
+        )
 
     is_docker = os.path.exists("/.dockerenv") or os.environ.get("BTB_DOCKER") == "1"
     allowed_paths: list[str] = []
@@ -253,6 +286,7 @@ def ticker_cmd(args: TickerCliArgs):
         GLOBAL_COOKIE_PATH,
         LOG_DIR,
         TEMP_PATH,
+        *get_persisted_uploaded_config_files(),
     ]:
         if not candidate:
             continue

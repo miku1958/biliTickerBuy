@@ -1880,3 +1880,7 @@ div:has(> .btb-update-status),
     height: 72px;
   }
 }
+
+.btb-hidden-sync {
+  display: none !important;
+}

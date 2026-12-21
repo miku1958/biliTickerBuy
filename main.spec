@@ -35,6 +35,8 @@ else:
     is_windowed = False
     is_console = True
 
+is_macos = sys.platform == "darwin"
+
 a = Analysis(
     ["main.py"],
     pathex=[project_root],
@@ -48,10 +50,51 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "py",
+        "tkinter",
+        "matplotlib",
+        "IPython",
+        "jupyter",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
+
+# Build an onedir macOS .app bundle so restarts avoid extracting a 90MB+ onefile
+# archive into a fresh _MEI temp directory, while keeping dist/biliTickerBuy as
+# a standalone onefile CLI binary compatible with release packaging and update.sh.
+app = None
+if is_macos:
+    exe_app = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="biliTickerBuy",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=icon_file if icon_file else None,
+    )
+    app = BUNDLE(
+        exe_app,
+        a.binaries,
+        a.datas,
+        name="biliTickerBuy.app",
+        icon=icon_file,
+        bundle_identifier="com.mikumifa.bilitickerbuy",  # 标识符瞎编的，用的github地址，可以随便改
+    )
 
 exe = EXE(
     pyz,
@@ -63,7 +106,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=not is_macos,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=True,
@@ -74,14 +117,3 @@ exe = EXE(
     entitlements_file=None,
     icon=icon_file if icon_file else None,
 )
-
-# macOS构建`.app`应用
-# 运行后会构建两个应用，一个是不会跳出命令行的带icon的程序，另一个则是命令行应用，没有icon
-app = None
-if sys.platform == "darwin":
-    app = BUNDLE(
-        exe,
-        name="biliTickerBuy.app",
-        icon=icon_file,
-        bundle_identifier="com.mikumifa.bilitickerbuy",  # 标识符瞎编的，用的github地址，可以随便改
-    )

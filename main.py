@@ -1,21 +1,15 @@
 from __future__ import annotations
 
+import os
 import sys
 import warnings
 from typing import Annotated
 
-import tyro
-from starlette.exceptions import StarletteDeprecationWarning
-from app_cmd.buy import buy_cmd
-from app_cmd.cli_args import BuyCliArgs, TickerCliArgs
-from app_cmd.ticker import ticker_cmd
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 
-warnings.filterwarnings(
-    "ignore",
-    message=r".*HTTP_422_UNPROCESSABLE_ENTITY.*",
-    category=StarletteDeprecationWarning,
-    module=r"gradio\.routes",
-)
+import tyro
+from app_cmd.cli_args import BuyCliArgs, TickerCliArgs
+
 BuyCommand = Annotated[
     BuyCliArgs,
     tyro.conf.subcommand(name="buy", prefix_name=False),
@@ -71,10 +65,21 @@ def main() -> None:
     argv = _normalize_argv(sys.argv[1:])
     command = tyro.cli(CliCommand, args=argv)  # type: ignore
     if isinstance(command, BuyCliArgs):
+        from app_cmd.buy import buy_cmd
+
         # buy(无头)命令下用环境变量回填未显式传入的字段：CLI > env(BTB_*) > 默认值
         command = command.merge_env(_explicit_cli_flags(argv))
         buy_cmd(command)
         return
+    from starlette.exceptions import StarletteDeprecationWarning
+    from app_cmd.ticker import ticker_cmd
+
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*HTTP_422_UNPROCESSABLE_ENTITY.*",
+        category=StarletteDeprecationWarning,
+        module=r"gradio\.routes",
+    )
     ticker_cmd(command)
 
 
