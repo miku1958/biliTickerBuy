@@ -31,10 +31,15 @@ ticket_value: List[Dict[str, Any]] = []
 project_name: str = ""
 ticket_str_list: List[str] = []
 sales_dates: list[str] = []
+current_selected_date: str | None = None
 project_id = 0
 is_hot_project = False
+project_has_eticket = False
 ticket_context_account_uid: str | None = None
 ticket_context_invalidated = False
+
+SETTINGS_PROJECT_HISTORY_KEY = "settings.project_history"
+MAX_SETTINGS_PROJECT_HISTORY = 30
 
 
 def _format_account_choice(uid: str, name: str, level: int) -> str:
@@ -266,8 +271,10 @@ def _reset_ticket_context(*, invalidated: bool = False) -> None:
     global project_name
     global ticket_str_list
     global sales_dates
+    global current_selected_date
     global project_id
     global is_hot_project
+    global project_has_eticket
     global ticket_context_account_uid
     global ticket_context_invalidated
 
@@ -277,10 +284,294 @@ def _reset_ticket_context(*, invalidated: bool = False) -> None:
     project_name = ""
     ticket_str_list = []
     sales_dates = []
+    current_selected_date = None
     project_id = 0
     is_hot_project = False
+    project_has_eticket = False
     ticket_context_account_uid = None
     ticket_context_invalidated = invalidated
+
+
+def _invalidate_account_ticket_context() -> None:
+    """Clear only account-specific context while preserving loaded project/ticket state."""
+    global buyer_value
+    global addr_value
+    global ticket_context_account_uid
+    global ticket_context_invalidated
+
+    buyer_value = []
+    addr_value = []
+    ticket_context_account_uid = None
+    ticket_context_invalidated = True
+
+
+def _canonical_project_url(raw_input: Any, resolved_project_id: int) -> str:
+    text = str(raw_input or "").strip()
+    if text and ("http://" in text or "https://" in text):
+        return text
+    return f"https://show.bilibili.com/platform/detail.html?id={resolved_project_id}"
+
+
+def _normalize_project_history_entries(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pid = _read_positive_int(item.get("project_id"))
+        if pid is None or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        url = _canonical_project_url(item.get("url"), pid)
+        name = str(item.get("project_name") or "").strip()
+        selected_date = item.get("selected_date")
+        selected_date_str = (
+            str(selected_date).strip()
+            if isinstance(selected_date, str) and selected_date.strip()
+            else None
+        )
+        screen_id = _read_positive_int(item.get("selected_screen_id"))
+        sku_id = _read_positive_int(item.get("selected_sku_id"))
+        ticket_label = item.get("selected_ticket_label")
+        ticket_label_str = (
+            str(ticket_label).strip()
+            if isinstance(ticket_label, str) and ticket_label.strip()
+            else None
+        )
+        buyer_name = item.get("people_buyer_name")
+        buyer_name_str = str(buyer_name) if isinstance(buyer_name, str) else ""
+        buyer_phone = item.get("people_buyer_phone")
+        buyer_phone_str = str(buyer_phone) if isinstance(buyer_phone, str) else ""
+        try:
+            updated_at = float(item.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            updated_at = 0.0
+        normalized.append(
+            {
+                "project_id": pid,
+                "url": url,
+                "project_name": name,
+                "selected_date": selected_date_str,
+                "selected_screen_id": screen_id,
+                "selected_sku_id": sku_id,
+                "selected_ticket_label": ticket_label_str,
+                "people_buyer_name": buyer_name_str,
+                "people_buyer_phone": buyer_phone_str,
+                "updated_at": updated_at,
+            }
+        )
+        if len(normalized) >= MAX_SETTINGS_PROJECT_HISTORY:
+            break
+    return normalized
+
+
+def _load_project_history() -> list[dict[str, Any]]:
+    try:
+        raw = ConfigDB.get(SETTINGS_PROJECT_HISTORY_KEY)
+    except Exception as exc:
+        logger.warning(f"读取历史活动列表失败: {exc}")
+        return []
+    return _normalize_project_history_entries(raw)
+
+
+def _save_project_history(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized = _normalize_project_history_entries(entries)
+    try:
+        ConfigDB.insert(SETTINGS_PROJECT_HISTORY_KEY, normalized)
+    except Exception as exc:
+        logger.warning(f"保存历史活动列表失败: {exc}")
+    return normalized
+
+
+def _upsert_project_history(
+    target_project_id: int,
+    *,
+    url: str | None = None,
+    target_project_name: str | None = None,
+    selected_date: str | None = None,
+    selected_screen_id: int | None = None,
+    selected_sku_id: int | None = None,
+    selected_ticket_label: str | None = None,
+    people_buyer_name: str | None = None,
+    people_buyer_phone: str | None = None,
+    clear_ticket_selection: bool = False,
+    move_to_top: bool = True,
+) -> dict[str, Any] | None:
+    pid = _read_positive_int(target_project_id)
+    if pid is None:
+        return None
+    entries = _load_project_history()
+    existing_idx = next(
+        (idx for idx, item in enumerate(entries) if item["project_id"] == pid),
+        None,
+    )
+    if existing_idx is not None:
+        entry = dict(entries.pop(existing_idx))
+    else:
+        entry = {
+            "project_id": pid,
+            "url": _canonical_project_url(url, pid),
+            "project_name": "",
+            "selected_date": None,
+            "selected_screen_id": None,
+            "selected_sku_id": None,
+            "selected_ticket_label": None,
+            "people_buyer_name": "",
+            "people_buyer_phone": "",
+            "updated_at": 0.0,
+        }
+
+    if url is not None and str(url).strip():
+        entry["url"] = _canonical_project_url(url, pid)
+    if target_project_name is not None and str(target_project_name).strip():
+        entry["project_name"] = str(target_project_name).strip()
+    if selected_date is not None:
+        entry["selected_date"] = str(selected_date).strip() or None
+    if clear_ticket_selection:
+        entry["selected_screen_id"] = None
+        entry["selected_sku_id"] = None
+        entry["selected_ticket_label"] = None
+    else:
+        if selected_screen_id is not None:
+            entry["selected_screen_id"] = _read_positive_int(selected_screen_id)
+        if selected_sku_id is not None:
+            entry["selected_sku_id"] = _read_positive_int(selected_sku_id)
+        if selected_ticket_label is not None:
+            entry["selected_ticket_label"] = str(selected_ticket_label).strip() or None
+    if people_buyer_name is not None:
+        entry["people_buyer_name"] = str(people_buyer_name)
+    if people_buyer_phone is not None:
+        entry["people_buyer_phone"] = str(people_buyer_phone)
+    entry["updated_at"] = time.time()
+
+    if move_to_top or existing_idx is None:
+        entries.insert(0, entry)
+    else:
+        entries.insert(min(existing_idx, len(entries)), entry)
+
+    _save_project_history(entries)
+    return entry
+
+
+def _get_project_history_entry(selected_project_id: Any) -> dict[str, Any] | None:
+    pid = _read_positive_int(selected_project_id)
+    if pid is None:
+        return None
+    for entry in _load_project_history():
+        if entry["project_id"] == pid:
+            return entry
+    return None
+
+
+def _format_project_history_label(entry: dict[str, Any]) -> str:
+    name = str(entry.get("project_name") or "").strip()
+    pid = entry["project_id"]
+    if name:
+        return f"{name}（ID: {pid}）"
+    return f"活动 {pid}"
+
+
+def _get_project_history_choices() -> list[tuple[str, str]]:
+    return [
+        (_format_project_history_label(entry), str(entry["project_id"]))
+        for entry in _load_project_history()
+    ]
+
+
+def _get_last_project_url() -> str:
+    entries = _load_project_history()
+    if not entries:
+        return ""
+    return str(entries[0].get("url") or "")
+
+
+def _find_matching_ticket_index(
+    saved_screen_id: int | None,
+    saved_sku_id: int | None,
+    saved_ticket_label: str | None = None,
+) -> int | None:
+    if saved_screen_id is not None and saved_sku_id is not None:
+        for idx, item in enumerate(ticket_value):
+            ticket = item.get("ticket") if isinstance(item, dict) else None
+            if not isinstance(ticket, dict):
+                continue
+            if (
+                _read_positive_int(ticket.get("screen_id")) == saved_screen_id
+                and _read_positive_int(ticket.get("id")) == saved_sku_id
+            ):
+                return idx
+    if saved_ticket_label:
+        for idx, label in enumerate(ticket_str_list):
+            if label == saved_ticket_label:
+                return idx
+    return None
+
+
+def _fetch_account_buyer_and_addr(
+    target_project_id: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str], str]:
+    try:
+        buyer_json = util.main_request.get(
+            url=f"https://show.bilibili.com/api/ticket/buyer/list?is_default&projectId={target_project_id}"
+        ).json()
+        addr_json = util.main_request.get(
+            url="https://show.bilibili.com/api/ticket/addr/list"
+        ).json()
+        buyers = buyer_json["data"]["list"]
+        addrs = addr_json["data"]["addr_list"]
+        buyer_labels = [f"{item['name']}-{item['personal_id']}" for item in buyers]
+        addr_labels = [
+            f"{item['addr']}-{item['name']}-{item['phone']}" for item in addrs
+        ]
+        return buyers, addrs, buyer_labels, addr_labels, ""
+    except Exception as exc:
+        logger.warning(f"获取购票人或收货地址失败: {exc}")
+        return (
+            [],
+            [],
+            [],
+            [],
+            "票档和日期已获取；请先在“账号登录”页重新登录，以加载实名购票人和收货地址。",
+        )
+
+
+def _populate_ticket_lists_from_screens(
+    screens: list[dict[str, Any]],
+    *,
+    default_project_id: int,
+    has_eticket: bool = False,
+) -> None:
+    global ticket_str_list
+    global ticket_value
+
+    ticket_str_list = []
+    ticket_value = []
+
+    for screen in screens:
+        if "name" not in screen:
+            continue
+        screen_name = screen["name"]
+        screen_id = screen["id"]
+        current_project_id = screen.get("project_id", default_project_id)
+        express_fee = (
+            0
+            if has_eticket
+            else max(int(screen.get("express_fee", 0) or 0), 0)
+        )
+        for ticket in screen["ticket_list"]:
+            ticket_price = int(ticket.get("price", 0)) + express_fee
+            ticket["price"] = ticket_price
+            ticket["screen"] = screen_name
+            ticket["screen_id"] = screen_id
+            ticket["is_hot_project"] = is_hot_project
+            if "link_id" in screen:
+                ticket["link_id"] = screen["link_id"]
+            ticket_str_list.append(
+                _format_ticket_option(screen_name, ticket, ticket_price)
+            )
+            ticket_value.append({"project_id": current_project_id, "ticket": ticket})
 
 
 def _format_ticket_option(screen_name: str, ticket: dict, ticket_price: int) -> str:
@@ -325,34 +616,75 @@ def _resolve_project_input(project_input: Any) -> tuple[int, int | str, str]:
     raise gr.Error("请输入活动详情页链接，或直接输入纯数字票务 ID。")
 
 
-def on_submit_ticket_id(num):
+def _load_project_context(
+    raw_input: Any,
+    *,
+    preferred_date: str | None = None,
+) -> tuple[
+    int | str,
+    str,
+    list[str],
+    list[str],
+    str,
+    bool,
+    str | None,
+]:
     global buyer_value
     global addr_value
     global ticket_value
     global project_name
     global ticket_str_list
     global sales_dates
+    global current_selected_date
     global project_id
     global is_hot_project
+    global project_has_eticket
     global ticket_context_account_uid
 
+    _reset_ticket_context()
+    resolved_project_id, num, extracted_id_message = _resolve_project_input(raw_input)
+
     try:
-        _reset_ticket_context()
-        _, num, extracted_id_message = _resolve_project_input(num)
+        data = fetch_project_payload(request=util.main_request, project_id=num)
+    except Exception as exc:
+        raise gr.Error(
+            str(exc) or "票务信息返回异常，当前活动页暂时不可用。"
+        ) from exc
 
+    project_id = data["id"]
+    project_name = data["name"]
+    is_hot_project = data["hotProject"]
+    project_has_eticket = bool(data.get("has_eticket"))
+    sales_dates = [t["date"] for t in data["sales_dates"]]
+    sales_dates_show = len(sales_dates) != 0
+
+    effective_date: str | None = None
+    if sales_dates_show:
+        if preferred_date and (
+            preferred_date == "全部日期" or preferred_date in sales_dates
+        ):
+            effective_date = preferred_date
+        else:
+            effective_date = "全部日期"
+
+    if effective_date and effective_date != "全部日期":
         try:
-            data = fetch_project_payload(request=util.main_request, project_id=num)
+            screens = _fetch_date_screens_with_link_goods(
+                util.main_request, project_id, effective_date
+            )
         except Exception as exc:
-            raise gr.Error(
-                str(exc) or "票务信息返回异常，当前活动页暂时不可用。"
-            ) from exc
+            logger.warning(
+                f"按历史日期加载票务信息失败 ({project_id}, {effective_date})，回退至全部日期: {exc}"
+            )
+            screens = []
+        if not screens:
+            effective_date = "全部日期"
+    else:
+        screens = []
 
-        ticket_str_list = []
-        project_id = data["id"]
-        project_name = data["name"]
-        is_hot_project = data["hotProject"]
-        sales_dates = [t["date"] for t in data["sales_dates"]]
-        sales_dates_show = len(data["sales_dates"]) != 0
+    current_selected_date = effective_date
+
+    if not screens:
         for item in data["screen_list"]:
             item["project_id"] = data["id"]
 
@@ -370,68 +702,59 @@ def on_submit_ticket_id(num):
                     daily_screens.append(item)
 
         data["screen_list"] = _merge_screens(data["screen_list"], daily_screens)
-
-        data["screen_list"] = _merge_link_goods(
+        screens = _merge_link_goods(
             request=util.main_request,
             screen_list=data["screen_list"],
             project_id=project_id,
         )
 
-        for screen in data["screen_list"]:
-            if "name" not in screen:
-                continue
-            screen_name = screen["name"]
-            screen_id = screen["id"]
-            current_project_id = screen["project_id"]
-            express_fee = (
-                0
-                if data["has_eticket"]
-                else max(int(screen.get("express_fee", 0) or 0), 0)
-            )
+    _populate_ticket_lists_from_screens(
+        screens,
+        default_project_id=project_id,
+        has_eticket=project_has_eticket,
+    )
 
-            for ticket in screen["ticket_list"]:
-                ticket_price = int(ticket.get("price", 0)) + express_fee
-                ticket["price"] = ticket_price
-                ticket["screen"] = screen_name
-                ticket["screen_id"] = screen_id
-                ticket["is_hot_project"] = is_hot_project
-                if "link_id" in screen:
-                    ticket["link_id"] = screen["link_id"]
-                ticket_str_list.append(
-                    _format_ticket_option(screen_name, ticket, ticket_price)
-                )
-                ticket_value.append(
-                    {"project_id": current_project_id, "ticket": ticket}
-                )
+    ticket_context_account_uid = _get_active_account_uid()
+    (
+        buyer_value,
+        addr_value,
+        buyer_str_list,
+        addr_str_list,
+        account_data_hint,
+    ) = _fetch_account_buyer_and_addr(project_id)
+    if account_data_hint:
+        gr.Warning(account_data_hint)
 
-        ticket_context_account_uid = _get_active_account_uid()
-        buyer_value = []
-        addr_value = []
-        buyer_str_list: list[str] = []
-        addr_str_list: list[str] = []
-        account_data_hint = ""
+    canonical_url = _canonical_project_url(raw_input, int(project_id or resolved_project_id))
+    _upsert_project_history(
+        int(project_id),
+        url=canonical_url,
+        target_project_name=project_name,
+        move_to_top=True,
+    )
 
-        # 票务详情是公开数据；账号失效时仍应保留已加载的票档和日期，
-        # 让用户能确认活动信息，而不是把所有下拉框一并清空。
-        try:
-            buyer_json = util.main_request.get(
-                url=f"https://show.bilibili.com/api/ticket/buyer/list?is_default&projectId={project_id}"
-            ).json()
-            addr_json = util.main_request.get(
-                url="https://show.bilibili.com/api/ticket/addr/list"
-            ).json()
-            buyer_value = buyer_json["data"]["list"]
-            addr_value = addr_json["data"]["addr_list"]
-            buyer_str_list = [
-                f"{item['name']}-{item['personal_id']}" for item in buyer_value
-            ]
-            addr_str_list = [
-                f"{item['addr']}-{item['name']}-{item['phone']}" for item in addr_value
-            ]
-        except Exception as exc:
-            logger.warning(f"获取购票人或收货地址失败: {exc}")
-            account_data_hint = "票档和日期已获取；请先在“账号登录”页重新登录，以加载实名购票人和收货地址。"
-            gr.Warning(account_data_hint)
+    return (
+        num,
+        extracted_id_message,
+        buyer_str_list,
+        addr_str_list,
+        account_data_hint,
+        sales_dates_show,
+        effective_date,
+    )
+
+
+def on_submit_ticket_id(num):
+    try:
+        (
+            resolved_num,
+            extracted_id_message,
+            buyer_str_list,
+            addr_str_list,
+            account_data_hint,
+            sales_dates_show,
+            effective_date,
+        ) = _load_project_context(num)
 
         yield [
             gr.update(choices=ticket_str_list, value=None),
@@ -443,7 +766,7 @@ def on_submit_ticket_id(num):
                     title="票务信息",
                     badge="已获取",
                     lines=[
-                        ("票务 ID", str(num)),
+                        ("票务 ID", str(resolved_num)),
                         ("展会名称", project_name),
                     ],
                     hint=account_data_hint
@@ -453,7 +776,9 @@ def on_submit_ticket_id(num):
                 visible=True,
             ),
             gr.update(
-                choices=["全部日期", *sales_dates], visible=True, value="全部日期"
+                choices=["全部日期", *sales_dates],
+                visible=True,
+                value=effective_date or "全部日期",
             )
             if sales_dates_show
             else gr.update(choices=[], visible=False, value=None),
@@ -473,6 +798,174 @@ def on_submit_ticket_id(num):
         logger.exception(exc)
         gr.Warning("获取票务信息失败，请确认活动链接是否正确，或稍后重试。")
         yield _empty_ticket_info_updates()
+
+
+def sync_setting_tab_after_account_change():
+    """Refresh only account-scoped buyer/address lists when switching accounts."""
+    global buyer_value
+    global addr_value
+    global ticket_context_account_uid
+    global ticket_context_invalidated
+
+    if project_id <= 0:
+        return [
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(value=None, visible=False),
+            gr.update(value=None, visible=False),
+        ]
+
+    (
+        buyers,
+        addrs,
+        buyer_str_list,
+        addr_str_list,
+        account_data_hint,
+    ) = _fetch_account_buyer_and_addr(project_id)
+    buyer_value = buyers
+    addr_value = addrs
+    if account_data_hint:
+        ticket_context_account_uid = None
+        ticket_context_invalidated = True
+        hint_text = (
+            "账号已切换，但未能加载新账号的实名购票人和收货地址；"
+            "原票档与页面设置已保留，请先重新登录。"
+        )
+        gr.Warning(hint_text)
+    else:
+        ticket_context_account_uid = _get_active_account_uid()
+        ticket_context_invalidated = False
+        hint_text = "账号已切换，已刷新新账号的实名购票人与收货地址，原票档与页面设置已保留。"
+
+    return [
+        gr.update(choices=buyer_str_list, value=[]),
+        gr.update(choices=addr_str_list, value=None),
+        gr.update(
+            value=_render_ticket_info_html(
+                title="票务信息",
+                badge="账号已切换",
+                lines=[
+                    ("票务 ID", str(project_id)),
+                    ("展会名称", project_name),
+                ],
+                hint=hint_text,
+            ),
+            visible=True,
+        ),
+        gr.update(value=None, visible=False),
+        gr.update(value=None, visible=False),
+    ]
+
+
+def on_select_project_history(selected_project_id: Any):
+    """Select a cached activity from dropdown and restore all non-account settings."""
+    entry = _get_project_history_entry(selected_project_id)
+    if entry is None:
+        return [
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(choices=_get_project_history_choices(), value=None),
+            gr.update(),
+            gr.update(),
+        ]
+
+    saved_url = entry["url"]
+    saved_date = entry.get("selected_date")
+    saved_screen_id = entry.get("selected_screen_id")
+    saved_sku_id = entry.get("selected_sku_id")
+    saved_ticket_label = entry.get("selected_ticket_label")
+    saved_buyer_name = entry.get("people_buyer_name") or (
+        ConfigDB.get("people_buyer_name") or ""
+    )
+    saved_buyer_phone = entry.get("people_buyer_phone") or (
+        ConfigDB.get("people_buyer_phone") or ""
+    )
+
+    try:
+        (
+            resolved_num,
+            _extracted_id_message,
+            buyer_str_list,
+            addr_str_list,
+            account_data_hint,
+            sales_dates_show,
+            effective_date,
+        ) = _load_project_context(saved_url, preferred_date=saved_date)
+
+        restored_ticket_idx = _find_matching_ticket_index(
+            saved_screen_id,
+            saved_sku_id,
+            saved_ticket_label,
+        )
+        restored_ticket_value = (
+            ticket_str_list[restored_ticket_idx]
+            if restored_ticket_idx is not None
+            and 0 <= restored_ticket_idx < len(ticket_str_list)
+            else None
+        )
+        history_choices = _get_project_history_choices()
+        restore_hint = (
+            account_data_hint
+            or (
+                "已加载历史活动并恢复除账号外的页面设置，请确认实名购票人和收货地址。"
+                if restored_ticket_value is not None
+                else "已加载历史活动并恢复页面设置；原选中票档可能已变动，请确认票档、购票人和地址。"
+            )
+        )
+        return [
+            gr.update(value=saved_url),
+            gr.update(choices=ticket_str_list, value=restored_ticket_value),
+            gr.update(choices=buyer_str_list, value=[]),
+            gr.update(choices=addr_str_list, value=None),
+            gr.update(visible=True),
+            gr.update(
+                value=_render_ticket_info_html(
+                    title="票务信息",
+                    badge="已恢复历史设置",
+                    lines=[
+                        ("票务 ID", str(resolved_num)),
+                        ("展会名称", project_name),
+                    ],
+                    hint=restore_hint,
+                ),
+                visible=True,
+            ),
+            gr.update(
+                choices=["全部日期", *sales_dates],
+                visible=True,
+                value=effective_date or "全部日期",
+            )
+            if sales_dates_show
+            else gr.update(choices=[], visible=False, value=None),
+            gr.update(value=saved_buyer_name),
+            gr.update(value=saved_buyer_phone),
+            gr.update(choices=history_choices, value=str(project_id)),
+            gr.update(value=None, visible=False),
+            gr.update(value=None, visible=False),
+        ]
+    except gr.Error as exc:
+        gr.Warning(exc.message)
+    except Exception as exc:
+        logger.exception(exc)
+        gr.Warning("加载历史活动失败，请确认网络或活动链接是否仍然有效。")
+
+    return [
+        gr.update(value=saved_url),
+        *_empty_ticket_info_updates(),
+        gr.update(value=saved_buyer_name),
+        gr.update(value=saved_buyer_phone),
+        gr.update(choices=_get_project_history_choices(), value=str(entry["project_id"])),
+        gr.update(value=None, visible=False),
+        gr.update(value=None, visible=False),
+    ]
 
 
 def extract_id_from_url(url):
@@ -537,6 +1030,25 @@ def on_submit_all(
 
         ConfigDB.insert("people_buyer_name", people_buyer_name)
         ConfigDB.insert("people_buyer_phone", people_buyer_phone)
+        if project_id > 0:
+            _upsert_project_history(
+                int(project_id),
+                url=(
+                    _canonical_project_url(ticket_id, int(project_id))
+                    if resolved_project_id == int(project_id)
+                    else None
+                ),
+                target_project_name=project_name or None,
+                selected_date=current_selected_date or "全部日期",
+                selected_screen_id=_read_positive_int(
+                    ticket_cur["ticket"].get("screen_id")
+                ),
+                selected_sku_id=_read_positive_int(ticket_cur["ticket"].get("id")),
+                selected_ticket_label=ticket_str_list[ticket_info],
+                people_buyer_name=people_buyer_name,
+                people_buyer_phone=people_buyer_phone,
+                move_to_top=True,
+            )
 
         address_cur = addr_value[address_index]
         username = util.main_request.get_request_name()
@@ -599,7 +1111,7 @@ def upload_file(filepath):
         account = util.main_request.cookieManager.add_account(cookies)
         set_main_request(BiliRequest(cookies_config_path=GLOBAL_COOKIE_PATH))
         util.main_request.cookieManager.db.insert("cookie", account.cookies)
-        _reset_ticket_context(invalidated=True)
+        _invalidate_account_ticket_context()
         gr.Info(f"已导入账号 {account.name}", duration=5)
 
         new_choices = [
@@ -725,7 +1237,7 @@ def login_tab(account_change_state=None):
         def _activate_account(account) -> None:
             set_main_request(BiliRequest(cookies_config_path=GLOBAL_COOKIE_PATH))
             util.main_request.cookieManager.db.insert("cookie", account.cookies)
-            _reset_ticket_context(invalidated=True)
+            _invalidate_account_ticket_context()
             name = util.main_request.get_request_name()
             if name == "未登录":
                 gr.Warning(
@@ -908,7 +1420,7 @@ def login_tab(account_change_state=None):
             if was_active:
                 set_main_request(BiliRequest(cookies_config_path=GLOBAL_COOKIE_PATH))
                 util.main_request.cookieManager.db.delete("cookie")
-                _reset_ticket_context(invalidated=True)
+                _invalidate_account_ticket_context()
                 gr.Info(
                     f"已删除最后一个账号 {account.name if account else uid}，当前无活跃账号",
                     duration=5,
@@ -1001,9 +1513,18 @@ def setting_tab(account_change_state=None):
                 </div>
                 """
             )
+            project_history_ui = gr.Dropdown(
+                label="历史活动列表（选择后自动填入链接并恢复除账号外的页面设置）",
+                choices=_get_project_history_choices(),
+                value=None,
+                interactive=True,
+                allow_custom_value=False,
+                filterable=False,
+            )
             with gr.Row(elem_classes="btb-action-band !items-end"):
                 ticket_id_ui = gr.Textbox(
                     label="想抢票的活动链接",
+                    value=_get_last_project_url,
                     interactive=True,
                     placeholder="https://show.bilibili.com/platform/detail.html?id=xxxx",
                     scale=5,
@@ -1088,42 +1609,104 @@ def setting_tab(account_change_state=None):
                     outputs=[config_output_ui, config_file_ui],
                 )
 
-            def reset_setting_tab_after_account_change():
-                return [
-                    gr.update(choices=[], value=None),
-                    gr.update(choices=[], value=[]),
-                    gr.update(choices=[], value=None),
-                    gr.update(visible=False),
-                    gr.update(value="", visible=False),
-                    gr.update(choices=[], visible=False, value=None),
-                    gr.update(value=ConfigDB.get("people_buyer_name") or ""),
-                    gr.update(value=ConfigDB.get("people_buyer_phone") or ""),
-                    gr.update(value=None, visible=False),
-                    gr.update(value=None, visible=False),
-                ]
+            def _persist_selected_ticket(ticket_idx):
+                if (
+                    project_id <= 0
+                    or not isinstance(ticket_idx, int)
+                    or ticket_idx < 0
+                    or ticket_idx >= len(ticket_value)
+                ):
+                    return
+                selected_ticket = ticket_value[ticket_idx]["ticket"]
+                _upsert_project_history(
+                    int(project_id),
+                    selected_date=current_selected_date or "全部日期",
+                    selected_screen_id=_read_positive_int(
+                        selected_ticket.get("screen_id")
+                    ),
+                    selected_sku_id=_read_positive_int(selected_ticket.get("id")),
+                    selected_ticket_label=(
+                        ticket_str_list[ticket_idx]
+                        if ticket_idx < len(ticket_str_list)
+                        else None
+                    ),
+                    move_to_top=False,
+                )
+
+            def _persist_contact_fields(buyer_name, buyer_phone):
+                name_str = str(buyer_name or "")
+                phone_str = str(buyer_phone or "")
+                ConfigDB.insert("people_buyer_name", name_str)
+                ConfigDB.insert("people_buyer_phone", phone_str)
+                if project_id > 0:
+                    _upsert_project_history(
+                        int(project_id),
+                        people_buyer_name=name_str,
+                        people_buyer_phone=phone_str,
+                        move_to_top=False,
+                    )
+
+            ticket_info_ui.change(
+                fn=_persist_selected_ticket,
+                inputs=[ticket_info_ui],
+                outputs=None,
+                show_progress="hidden",
+            )
+            people_buyer_name.input(
+                fn=_persist_contact_fields,
+                inputs=[people_buyer_name, people_buyer_phone],
+                outputs=None,
+                show_progress="hidden",
+            )
+            people_buyer_phone.input(
+                fn=_persist_contact_fields,
+                inputs=[people_buyer_name, people_buyer_phone],
+                outputs=None,
+                show_progress="hidden",
+            )
 
             if account_change_state is not None:
                 account_change_state.change(
-                    fn=reset_setting_tab_after_account_change,
+                    fn=sync_setting_tab_after_account_change,
                     inputs=None,
                     outputs=[
-                        ticket_info_ui,
                         people_ui,
                         address_ui,
-                        inner,
                         info_ui,
-                        date_ui,
-                        people_buyer_name,
-                        people_buyer_phone,
                         config_output_ui,
                         config_file_ui,
                     ],
                     show_progress="hidden",
                 )
 
+            def on_submit_ticket_id_ui(num, buyer_name, buyer_phone):
+                for updates in on_submit_ticket_id(num):
+                    if project_id > 0:
+                        existing = _get_project_history_entry(project_id)
+                        update_kwargs: dict[str, Any] = {"move_to_top": True}
+                        if (
+                            buyer_name
+                            and not (existing and existing.get("people_buyer_name"))
+                        ):
+                            update_kwargs["people_buyer_name"] = str(buyer_name)
+                        if (
+                            buyer_phone
+                            and not (existing and existing.get("people_buyer_phone"))
+                        ):
+                            update_kwargs["people_buyer_phone"] = str(buyer_phone)
+                        if len(update_kwargs) > 1:
+                            _upsert_project_history(int(project_id), **update_kwargs)
+                    yield [
+                        *updates,
+                        gr.update(
+                            choices=_get_project_history_choices(),
+                            value=str(project_id) if project_id > 0 else None,
+                        ),
+                    ]
+
             ticket_id_btn.click(
-                fn=on_submit_ticket_id,
-                inputs=ticket_id_ui,
+                fn=on_submit_ticket_id_ui,
+                inputs=[ticket_id_ui, people_buyer_name, people_buyer_phone],
                 outputs=[
                     ticket_info_ui,
                     people_ui,
@@ -1131,16 +1714,35 @@ def setting_tab(account_change_state=None):
                     inner,
                     info_ui,
                     date_ui,
+                    project_history_ui,
+                ],
+                show_progress="hidden",
+            )
+
+            project_history_ui.select(
+                fn=on_select_project_history,
+                inputs=[project_history_ui],
+                outputs=[
+                    ticket_id_ui,
+                    ticket_info_ui,
+                    people_ui,
+                    address_ui,
+                    inner,
+                    info_ui,
+                    date_ui,
+                    people_buyer_name,
+                    people_buyer_phone,
+                    project_history_ui,
+                    config_output_ui,
+                    config_file_ui,
                 ],
                 show_progress="hidden",
             )
 
             def on_submit_data(_date):
-                global ticket_str_list
-                global ticket_value
-                global is_hot_project
-                global project_id
-                global project_name
+                global current_selected_date
+                if _date == current_selected_date:
+                    return [gr.update(), gr.update()]
 
                 if project_id <= 0 or (
                     _date != "全部日期" and not _normalize_date_string(_date)
@@ -1156,40 +1758,25 @@ def setting_tab(account_change_state=None):
                     )
 
                     if not screens:
+                        current_selected_date = str(_date)
                         gr.Warning("该日期暂无票务信息。")
                         return [
                             gr.update(choices=[], value=None),
                             gr.update(value="", visible=False),
                         ]
 
-                    ticket_str_list = []
-                    ticket_value = []
-
-                    for screen in screens:
-                        screen_name = screen["name"]
-                        screen_id = screen["id"]
-                        express_fee = max(int(screen.get("express_fee", 0) or 0), 0)
-                        for ticket in screen["ticket_list"]:
-                            ticket_price = int(ticket["price"]) + express_fee
-                            ticket["price"] = ticket_price
-                            ticket["screen"] = screen_name
-                            ticket["screen_id"] = screen_id
-                            ticket["is_hot_project"] = is_hot_project
-                            if "link_id" in screen:
-                                ticket["link_id"] = screen["link_id"]
-                            ticket_str_list.append(
-                                _format_ticket_option(
-                                    screen_name,
-                                    ticket,
-                                    ticket_price,
-                                )
-                            )
-                            ticket_value.append(
-                                {
-                                    "project_id": screen.get("project_id", project_id),
-                                    "ticket": ticket,
-                                }
-                            )
+                    _populate_ticket_lists_from_screens(
+                        screens,
+                        default_project_id=project_id,
+                        has_eticket=project_has_eticket,
+                    )
+                    current_selected_date = str(_date)
+                    _upsert_project_history(
+                        int(project_id),
+                        selected_date=current_selected_date,
+                        clear_ticket_selection=True,
+                        move_to_top=False,
+                    )
 
                     return [
                         gr.update(choices=ticket_str_list, value=None),
@@ -1218,3 +1805,11 @@ def setting_tab(account_change_state=None):
                 inputs=date_ui,
                 outputs=[ticket_info_ui, info_ui],
             )
+
+            def load_setting_tab():
+                return [
+                    gr.update(choices=_get_project_history_choices(), value=None),
+                    gr.update(value=_get_last_project_url()),
+                ]
+
+    return load_setting_tab, [project_history_ui, ticket_id_ui]
